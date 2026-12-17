@@ -297,15 +297,19 @@ SYSTEM = """너는 BTC·ETH 엘리엇 파동, 피보나치, RSI 다이버전스,
 
 def ask_claude(c, events, ctx, img_path):
     key = os.getenv("ANTHROPIC_API_KEY")
-    if not key: return None
+    if not key:
+        print("ANTHROPIC_API_KEY 없음", flush=True); return None
     with open(img_path, "rb") as f: b64 = base64.b64encode(f.read()).decode()
     user = f"{c} 감지된 일:\n- " + "\n- ".join(e["kind"] for e in events) + f"\n\n참고 데이터(JSON):\n{json.dumps(ctx, ensure_ascii=False)}"
     body = {"model": MODEL, "max_tokens": 900, "system": SYSTEM, "messages": [{"role": "user", "content": [
         {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64}}, {"type": "text", "text": user}]}]}
     r = requests.post("https://api.anthropic.com/v1/messages", json=body, timeout=120,
                       headers={"x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json"})
-    r.raise_for_status()
-    return "".join(p.get("text", "") for p in r.json()["content"]).strip()
+    if r.status_code != 200:
+        print("Claude 응답 오류", r.status_code, r.text[:300], flush=True); return None
+    j = r.json(); txt = "".join(p.get("text", "") for p in j.get("content", []) if p.get("type") == "text").strip()
+    print(f"Claude OK: {len(txt)}자, stop={j.get('stop_reason')}", flush=True)
+    return txt
 
 # ============ 알림 ============
 def notify(title, msg, img_path):
@@ -368,7 +372,7 @@ def main():
                     st["seen"][k] = now_ms; events.append(dict(kind=f"{b['side']} 확률 높은 자리 도착 ({b['lo']:,.0f}~{b['hi']:,.0f}: " + ", ".join(b["why"])[:120] + ")"))
         if FORCE and not events: events.append(dict(kind="시험 알림 (감지 없음)"))
         if not events:
-            print(c, "새로 감지된 것 없음", f"{last:,.2f}"); continue
+            print(c, "새로 감지된 것 없음", f"{last:,.2f}", flush=True); continue
         img = f"{c}_alert.png"
         draw(c, src, d15, R15, divs15, levels, fibs, bins, bw, boxes, img)
         msg = None
@@ -380,6 +384,7 @@ def main():
         if not msg:
             msg = ("감지: " + " / ".join(e["kind"] for e in events) + f"\nRSI 15분 {ctx['rsi_15m']} · 1시간 {ctx['rsi_1H']}\n{vtxt}\n" +
                    "\n".join(f"[{b['side']} 네모칸] {b['lo']:,.0f}~{b['hi']:,.0f}: " + ", ".join(b["why"]) for b in boxes) + "\n(AI 판단 없이 보낸 알림)")
+        print(c, "알림 보냄:", " / ".join(e["kind"] for e in events)[:200], "| AI" if st["ai"].get(today) else "| AI 없음", flush=True)
         notify(f"{c} {last:,.2f} | " + events[0]["kind"][:45], msg, img)
     keep = (dt.datetime.now(KST) - dt.timedelta(days=7)).strftime("%Y-%m-%d")
     st["ai"] = {k: v for k, v in st["ai"].items() if k >= keep}
