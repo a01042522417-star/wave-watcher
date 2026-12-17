@@ -239,59 +239,74 @@ def setup_font():
             plt.rcParams["font.family"] = name; return
 
 def draw(c, src, d, R, divs, levels, fibs, bins, bw, boxes, path):
-    setup_font(); N = 120; off = len(d) - N; d = d[-N:]; R = R[-N:]
-    fig = plt.figure(figsize=(13, 9)); fig.patch.set_facecolor("#131722")
-    gs = fig.add_gridspec(2, 2, height_ratios=[3, 1], width_ratios=[5, 1], hspace=.05, wspace=.02)
-    ax = fig.add_subplot(gs[0, 0]); ar = fig.add_subplot(gs[1, 0], sharex=ax); al = fig.add_subplot(gs[0, 1], sharey=ax)
-    for a in (ax, ar, al): a.set_facecolor("#131722"); a.tick_params(colors="#aaa", labelsize=8); a.grid(color="#222")
+    """깔끔한 그림: 캔들 + 오른쪽 네모칸(이름·가격 적힘) + 점선(확정선·무효선) + 다이버전스 + 아래 RSI"""
+    setup_font(); N = 96; off = len(d) - N; d = d[-N:]; R = R[-N:]; W = 34; BG = "#131722"
+    fig, (ax, ar) = plt.subplots(2, 1, figsize=(13, 8.5), gridspec_kw=dict(height_ratios=[3.2, 1], hspace=.05), sharex=True)
+    fig.patch.set_facecolor(BG)
+    for a in (ax, ar): a.set_facecolor(BG); a.tick_params(colors="#bbb", labelsize=8); a.grid(color="#222")
     for i, x in enumerate(d):
         col = "#26a69a" if x[4] >= x[1] else "#ef5350"
-        ax.plot([i, i], [x[3], x[2]], color=col, lw=.8)
+        ax.plot([i, i], [x[3], x[2]], color=col, lw=.9)
         ax.bar(i, max(abs(x[4] - x[1]), (x[2] - x[3]) * .02 + 1e-9), bottom=min(x[1], x[4]), color=col, width=.7)
     last = d[-1][4]; lo_p = min(x[3] for x in d); hi_p = max(x[2] for x in d)
-    for b in boxes: lo_p = min(lo_p, b["lo"]); hi_p = max(hi_p, b["hi"])
-    pad = (hi_p - lo_p) * .06; y0, y1 = lo_p - pad, hi_p + pad
-    for p, n, k in fibs:
-        if y0 < p < y1: ax.axhline(p, color="#ce93d8", ls=":", lw=.9); ax.text(N - 31, p, f"{n} {p:,.1f} ", color="#ce93d8", fontsize=7, va="center", ha="right")
+    near = lambda lo, hi: hi > last * .94 and lo < last * 1.06
+    fmt = (lambda v: f"{v:,.0f}") if last > 5000 else (lambda v: f"{v:,.1f}" if last < 100 else f"{v:,.0f}")
+    # 1) 네모칸 목록: 겹침 자리(진하게) + levels.json 지지·저항 구간(연하게, 겹침과 겹치면 생략)
+    rect = []
+    for b in boxes:
+        if not near(b["lo"], b["hi"]): continue
+        tags = [t for t, k in (("피보", "피보"), ("청산", "청산"), ("파동", "파동 자리")) if any(k in w_ for w_ in b["why"])]
+        name = "반등 자리" if b["side"] == "반등" else "저항 자리"
+        rect.append((b["lo"], b["hi"], "#00e676" if b["side"] == "반등" else "#ff5252", .22, f"{name} {fmt(b['lo'])}~{fmt(b['hi'])}", "+".join(tags) + " 겹침"))
     for lv in levels:
-        col = {"support": "#66bb6a", "resist": "#ef5350", "break_up": "#ffd54f", "break_down": "#ffa726"}[lv["kind"]]
-        if lv["high"] < y0 or lv["low"] > y1: continue
-        if lv["low"] == lv["high"]: ax.axhline(lv["low"], color=col, ls="--", lw=1)
-        else: ax.axhspan(lv["low"], lv["high"], color=col, alpha=.10)
-        ax.text(1, lv["high"], f" {lv['name']}", color=col, fontsize=7.5, va="bottom")
-    for b in boxes:   # 네모칸 = 여러 근거가 겹친 자리
-        col = "#00e676" if b["side"] == "반등" else "#ff5252"
-        ax.add_patch(Rectangle((N - 30, b["lo"]), 33, b["hi"] - b["lo"], fill=False, ec=col, lw=2.2))
-        ax.text(N - 30, b["hi"] if b["side"] == "반등" else b["lo"], f"{b['side']} 확률 높은 자리 (근거 {len(b['why'])}개)",
-                color=col, fontsize=8.5, fontweight="bold", va="bottom" if b["side"] == "반등" else "top",
-                bbox=dict(facecolor="#131722", edgecolor="none", alpha=.85, pad=1))
+        if lv["low"] == lv["high"] or not near(lv["low"], lv["high"]): continue
+        if any(not (lv["high"] < r[0] or lv["low"] > r[1]) for r in rect): continue
+        col = "#66bb6a" if lv["kind"] == "support" else "#ef9a9a"
+        rect.append((lv["low"], lv["high"], col, .12, f"{lv['name']} {fmt(lv['low'])}~{fmt(lv['high'])}", ""))
+    for r in rect: lo_p = min(lo_p, r[0]); hi_p = max(hi_p, r[1])
+    lines = [lv for lv in levels if lv["low"] == lv["high"] and last * .94 < lv["low"] < last * 1.06]
+    for lv in lines: lo_p = min(lo_p, lv["low"]); hi_p = max(hi_p, lv["low"])
+    pad = (hi_p - lo_p) * .07; y0, y1 = lo_p - pad, hi_p + pad; gap = (y1 - y0) * .045
+    used = []
+    for lo, hi, col, al, t1, t2 in sorted(rect, key=lambda r: r[0]):
+        ax.add_patch(Rectangle((N + .5, lo), W, hi - lo, fc=col, alpha=al, ec=col, lw=2))
+        y = (lo + hi) / 2
+        while any(abs(y - u) < gap for u in used): y += gap
+        used.append(y)
+        ax.text(N + W, y, t1 + (f"\n{t2}" if t2 else ""), color=col, fontsize=9, ha="right", va="center", fontweight="bold",
+                bbox=dict(facecolor=BG, edgecolor="none", alpha=.6, pad=1))
+    # 2) 점선: 확정선·무효선
+    for lv in lines:
+        col = "#ffd54f" if lv["kind"] == "break_up" else "#ff9800"
+        ax.axhline(lv["low"], color=col, ls="--", lw=1.1)
+        ax.text(1, lv["low"], f" {lv['name']} {fmt(lv['low'])}", color=col, fontsize=8.5, va="bottom")
+    # 3) 다이버전스
+    note = []
     for dv in divs:
         i1, i2 = dv["i1"] - off, dv["i2"] - off
-        if i1 < 0: continue
         col = "#66bb6a" if "상승" in dv["kind"] else "#ef5350"; ls = "--" if dv["forming"] else "-"
+        note.append(f"{'형성 중 ' if dv['forming'] else ''}{dv['kind']}: {fmt(dv['p1'])}(RSI {dv['r1']:.0f}) → {fmt(dv['p2'])}(RSI {dv['r2']:.0f})")
+        if i1 < 0: continue
         ax.plot([i1, i2], [dv["p1"], dv["p2"]], color=col, lw=2, ls=ls); ar.plot([i1, i2], [dv["r1"], dv["r2"]], color=col, lw=2, ls=ls)
-        ar.text(i2, dv["r2"], (" 형성 중: " if dv["forming"] else " ") + dv["kind"], color=col, fontsize=8, va="center")
+    if note: ax.text(1, y1, " 15분봉 " + "\n 15분봉 ".join(note), color="#ff8a80", fontsize=9, va="top")
+    # 4) 지금 가격
+    ax.axhline(last, color="#4fc3f7", ls=":", lw=.8)
+    ax.text(N + 1, last, f" 지금 {fmt(last)}", color="#4fc3f7", fontsize=9.5, fontweight="bold", va="center",
+            bbox=dict(facecolor=BG, edgecolor="#4fc3f7", pad=1.5))
     ar.plot(range(N), R, color="#4fc3f7", lw=1.3); ar.axhline(70, color="#ef5350", ls=":"); ar.axhline(30, color="#66bb6a", ls=":")
-    ar.text(N - 1, R[-1], f" {R[-1]:.0f}", color="#4fc3f7", fontsize=9, fontweight="bold"); ar.set_ylim(10, 90); ar.set_ylabel("RSI", color="#4fc3f7")
-    if bins:   # 오른쪽 = 청산 맵
-        mx = max(max(a, b) for a, b in bins.values()) or 1
-        for p, (Lq, Sq) in bins.items():
-            if y0 < p < y1:
-                if Lq and p < last: al.barh(p, Lq / mx, height=bw * .9, color="#26a69a")
-                if Sq and p > last: al.barh(p, Sq / mx, height=bw * .9, color="#ef5350")
-    al.set_xticks([]); al.set_title("청산 맵(추정)\n초록=롱 · 빨강=숏", color="#aaa", fontsize=8); plt.setp(al.get_yticklabels(), visible=False)
-    ax.axhline(last, color="w", ls=":", lw=.8); ax.set_ylim(y0, y1); ax.set_xlim(-1, N + 4)
+    ar.text(N, R[-1], f" {R[-1]:.0f}", color="#4fc3f7", fontsize=10, fontweight="bold"); ar.set_ylim(10, 90); ar.set_ylabel("RSI(15분)", color="#4fc3f7")
     ts = [dt.datetime.fromtimestamp(x[0] / 1000, KST) for x in d]; tk = list(range(0, N, 16))
-    ar.set_xticks(tk); ar.set_xticklabels([ts[i].strftime("%m/%d %H:%M") for i in tk]); plt.setp(ax.get_xticklabels(), visible=False)
-    ax.set_title(f"{c} 15분봉 · {src} · {ts[-1]:%m/%d %H:%M} 마감 · {last:,.2f}", color="#ffd54f", loc="left", fontsize=11)
-    plt.savefig(path, dpi=90, facecolor="#131722", bbox_inches="tight"); plt.close()
+    ar.set_xticks(tk); ar.set_xticklabels([ts[i].strftime("%m/%d %H:%M") for i in tk])
+    ax.set_ylim(y0, y1); ax.set_xlim(-1, N + W + 1)
+    ax.set_title(f"{c} 15분봉 · {ts[-1]:%m/%d %H:%M} 마감 · {fmt(last)}  ({src})", color="#ffd54f", loc="left", fontsize=12)
+    plt.savefig(path, dpi=95, facecolor=BG, bbox_inches="tight"); plt.close()
 
 # ============ Claude ============
 SYSTEM = """너는 BTC·ETH 엘리엇 파동, 피보나치, RSI 다이버전스, 거래량, 청산 맵을 보는 분석가야. 감시 프로그램이 뭔가를 감지했을 때만 불려.
 규칙:
 - 한국어, 아주 짧고 쉽게(전체 600자 이내). 어려운 말은 풀어서.
 - 순서: ① 무슨 일(한 줄) ② 세부 파동 위치, 그리고 이번 일로 큰 시간봉 파동(4시간·일봉) 카운트가 바뀌는지 ③ 다이버전스: 떴는지/뜰 것 같은지 + 지켜볼 RSI 숫자 ④ 거래량 해석(진짜 반등/힘 없는 반등 등) ⑤ 네모칸(피보·청산·파동이 겹친 자리) 중 가장 중요한 1~2개와 이유 ⑥ 꼭 볼 가격 2~3개(꼬리 기준인지 15분·1시간·4시간 종가 기준인지) ⑦ 확률 2~3줄(합 100%)
-- 그림이 같이 와. 그림의 네모칸·RSI·청산 막대를 근거로 써.
+- 그림이 같이 와. 그림의 네모칸(이름·가격 적힘)·점선·RSI를 근거로 써. 청산 몰린 곳은 참고 데이터(boxes의 why)에 있어.
 - 심리·뉴스 빼고 기술적으로만. 매수/매도 지시는 하지 마.
 - 마지막 줄: 파동 해석이라 틀릴 수 있고, 투자 조언이 아니에요."""
 
@@ -301,10 +316,12 @@ def ask_claude(c, events, ctx, img_path):
         print("ANTHROPIC_API_KEY 없음", flush=True); return None
     with open(img_path, "rb") as f: b64 = base64.b64encode(f.read()).decode()
     user = f"{c} 감지된 일:\n- " + "\n- ".join(e["kind"] for e in events) + f"\n\n참고 데이터(JSON):\n{json.dumps(ctx, ensure_ascii=False)}"
-    body = {"model": MODEL, "max_tokens": 900, "system": SYSTEM, "messages": [{"role": "user", "content": [
+    body = {"model": MODEL, "max_tokens": 4000, "thinking": {"type": "disabled"}, "system": SYSTEM, "messages": [{"role": "user", "content": [
         {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64}}, {"type": "text", "text": user}]}]}
-    r = requests.post("https://api.anthropic.com/v1/messages", json=body, timeout=120,
-                      headers={"x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json"})
+    hd = {"x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json"}
+    r = requests.post("https://api.anthropic.com/v1/messages", json=body, timeout=180, headers=hd)
+    if r.status_code == 400 and "thinking" in r.text:   # 생각(thinking) 끄기를 모르는 모델이면 빼고 다시
+        body.pop("thinking"); r = requests.post("https://api.anthropic.com/v1/messages", json=body, timeout=180, headers=hd)
     if r.status_code != 200:
         print("Claude 응답 오류", r.status_code, r.text[:300], flush=True); return None
     j = r.json(); txt = "".join(p.get("text", "") for p in j.get("content", []) if p.get("type") == "text").strip()
