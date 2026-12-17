@@ -31,10 +31,10 @@ jobs:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           FORCE_ALERT: ${{ github.event.inputs.force || '0' }}
-        run: python watcher.py
+        run: python -u watcher.py
       - name: 기록(state.json) 저장
         run: |
           git config user.name "wave-watcher"
           git config user.email "watcher@users.noreply.github.com"
           git add state.json
-          git diff --cached --quiet || (git commit -m "state 업데이트" && git push)
+          git diff --cached --quiet || (git commit -m "state 업데이트" && (git push || (git pull --rebase && git push)))
