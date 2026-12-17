@@ -239,67 +239,90 @@ def setup_font():
             plt.rcParams["font.family"] = name; return
 
 def draw(c, src, d, R, divs, levels, fibs, bins, bw, boxes, path):
-    """깔끔한 그림: 캔들 + 오른쪽 네모칸(이름·가격 적힘) + 점선(확정선·무효선) + 다이버전스 + 아래 RSI"""
-    setup_font(); N = 96; off = len(d) - N; d = d[-N:]; R = R[-N:]; W = 34; BG = "#131722"
-    fig, (ax, ar) = plt.subplots(2, 1, figsize=(13, 8.5), gridspec_kw=dict(height_ratios=[3.2, 1], hspace=.05), sharex=True)
+    """폰에서 보기 좋은 세로 그림: 캔들 + 오른쪽 네모칸(이름·가격·꼬리/종가 규칙) + 점선 + 다이버전스(빨강=하락, 초록=상승) + RSI"""
+    setup_font(); N = 72; off = len(d) - N; d = d[-N:]; R = R[-N:]; W = 46; BG = "#131722"
+    fig, (ax, ar) = plt.subplots(2, 1, figsize=(10, 12.5), gridspec_kw=dict(height_ratios=[3.3, 1], hspace=.04), sharex=True)
     fig.patch.set_facecolor(BG)
-    for a in (ax, ar): a.set_facecolor(BG); a.tick_params(colors="#bbb", labelsize=8); a.grid(color="#222")
+    for a in (ax, ar): a.set_facecolor(BG); a.tick_params(colors="#ccc", labelsize=11); a.grid(color="#222")
     for i, x in enumerate(d):
         col = "#26a69a" if x[4] >= x[1] else "#ef5350"
-        ax.plot([i, i], [x[3], x[2]], color=col, lw=.9)
-        ax.bar(i, max(abs(x[4] - x[1]), (x[2] - x[3]) * .02 + 1e-9), bottom=min(x[1], x[4]), color=col, width=.7)
+        ax.plot([i, i], [x[3], x[2]], color=col, lw=1.1)
+        ax.bar(i, max(abs(x[4] - x[1]), (x[2] - x[3]) * .02 + 1e-9), bottom=min(x[1], x[4]), color=col, width=.72)
     last = d[-1][4]; lo_p = min(x[3] for x in d); hi_p = max(x[2] for x in d)
-    near = lambda lo, hi: hi > last * .94 and lo < last * 1.06
-    fmt = (lambda v: f"{v:,.0f}") if last > 5000 else (lambda v: f"{v:,.1f}" if last < 100 else f"{v:,.0f}")
-    # 1) 네모칸 목록: 겹침 자리(진하게) + levels.json 지지·저항 구간(연하게, 겹침과 겹치면 생략)
+    near = lambda lo, hi: hi > last * .90 and lo < last * 1.10
+    fmt = (lambda v: f"{v:,.0f}") if last > 5000 else (lambda v: f"{v:,.0f}" if last > 500 else f"{v:,.2f}")
+    # 1) 네모칸: 겹침 자리(진하게) + levels.json 지지·저항(연하게)
     rect = []
     for b in boxes:
         if not near(b["lo"], b["hi"]): continue
         tags = [t for t, k in (("피보", "피보"), ("청산", "청산"), ("파동", "파동 자리")) if any(k in w_ for w_ in b["why"])]
-        name = "반등 자리" if b["side"] == "반등" else "저항 자리"
-        rect.append((b["lo"], b["hi"], "#00e676" if b["side"] == "반등" else "#ff5252", .22, f"{name} {fmt(b['lo'])}~{fmt(b['hi'])}", "+".join(tags) + " 겹침"))
+        rect.append(dict(lo=b["lo"], hi=b["hi"], up=b["side"] == "반등", strong=True,
+                         t1=("반등 자리 " if b["side"] == "반등" else "저항 자리 ") + f"{fmt(b['lo'])}~{fmt(b['hi'])}", t2="+".join(tags) + " 겹침"))
     for lv in levels:
         if lv["low"] == lv["high"] or not near(lv["low"], lv["high"]): continue
-        if any(not (lv["high"] < r[0] or lv["low"] > r[1]) for r in rect): continue
-        col = "#66bb6a" if lv["kind"] == "support" else "#ef9a9a"
-        rect.append((lv["low"], lv["high"], col, .12, f"{lv['name']} {fmt(lv['low'])}~{fmt(lv['high'])}", ""))
-    for r in rect: lo_p = min(lo_p, r[0]); hi_p = max(hi_p, r[1])
-    lines = [lv for lv in levels if lv["low"] == lv["high"] and last * .94 < lv["low"] < last * 1.06]
+        if any(not (lv["high"] < r["lo"] or lv["low"] > r["hi"]) for r in rect): continue
+        rect.append(dict(lo=lv["low"], hi=lv["high"], up=lv["kind"] == "support", strong=False,
+                         t1=f"{lv['name']}", t2=f"{fmt(lv['low'])}~{fmt(lv['high'])}"))
+    # 가까운 것(±4.5%) + 아래·위로 가장 가까운 네모칸 하나씩은 꼭 보여주기
+    close = lambda r: r["hi"] > last * .955 and r["lo"] < last * 1.045
+    dn = [r for r in rect if r["hi"] < last]; upp = [r for r in rect if r["lo"] > last]
+    must = ([max(dn, key=lambda r: r["hi"])] if dn else []) + ([min(upp, key=lambda r: r["lo"])] if upp else [])
+    allr = list(rect); rect = [r for r in rect if close(r) or r in must]
+    lines = [lv for lv in levels if lv["low"] == lv["high"] and last * .955 < lv["low"] < last * 1.045]
+    # 다음 자리 찾기 (규칙 문장용)
+    sup_pts = sorted([r["lo"] for r in allr] + [r["hi"] for r in allr] + [lv["low"] for lv in levels if lv["low"] == lv["high"]])
+    for r in rect:
+        if r["up"]:
+            nxt = [p for p in sup_pts if p < r["lo"] * .998]
+            r["rule"] = f"꼬리는 OK · 15분 종가 {fmt(r['lo'])} 아래면\n깊은 하락 → 다음 {fmt(max(nxt))}" if nxt else f"꼬리는 OK · 15분 종가 {fmt(r['lo'])} 아래면 깊은 하락"
+        else:
+            nxt = [p for p in sup_pts if p > r["hi"] * 1.002]
+            r["rule"] = f"15분 종가 {fmt(r['hi'])} 위면 돌파\n→ 다음 {fmt(min(nxt))}" if nxt else f"15분 종가 {fmt(r['hi'])} 위면 돌파"
+    for r in rect: lo_p = min(lo_p, r["lo"]); hi_p = max(hi_p, r["hi"])
     for lv in lines: lo_p = min(lo_p, lv["low"]); hi_p = max(hi_p, lv["low"])
-    pad = (hi_p - lo_p) * .07; y0, y1 = lo_p - pad, hi_p + pad; gap = (y1 - y0) * .045
-    used = []
-    for lo, hi, col, al, t1, t2 in sorted(rect, key=lambda r: r[0]):
-        ax.add_patch(Rectangle((N + .5, lo), W, hi - lo, fc=col, alpha=al, ec=col, lw=2))
-        y = (lo + hi) / 2
-        while any(abs(y - u) < gap for u in used): y += gap
-        used.append(y)
-        ax.text(N + W, y, t1 + (f"\n{t2}" if t2 else ""), color=col, fontsize=9, ha="right", va="center", fontweight="bold",
-                bbox=dict(facecolor=BG, edgecolor="none", alpha=.6, pad=1))
-    # 2) 점선: 확정선·무효선
+    pad = (hi_p - lo_p) * .09; y0, y1 = lo_p - pad, hi_p + pad
+    below = [r for r in rect if r["up"] and r["hi"] < last * 1.002]; above = [r for r in rect if not r["up"] and r["lo"] > last * .998]
+    key_r = ([max(below, key=lambda r: r["hi"])] if below else []) + ([min(above, key=lambda r: r["lo"])] if above else [])
+    for r in rect:
+        col = ("#00e676" if r["up"] else "#ff5252") if r["strong"] else ("#81c784" if r["up"] else "#ef9a9a")
+        ax.add_patch(Rectangle((N + .5, r["lo"]), W, r["hi"] - r["lo"], fc=col, alpha=.25 if r["strong"] else .13, ec=col, lw=2.2))
+        ax.text(N + W, (r["lo"] + r["hi"]) / 2, f"{r['t1']}\n{r['t2']}", color=col, fontsize=12, ha="right", va="center", fontweight="bold",
+                bbox=dict(facecolor=BG, edgecolor="none", alpha=.7, pad=1))
+        if r in key_r:   # 가장 가까운 반등·저항 자리에만 규칙 표시
+            off_y = max(0, (y1 - y0) * .05 - (r["hi"] - r["lo"]) / 2)
+            ax.text(N + W, (r["lo"] - off_y) if r["up"] else (r["hi"] + off_y), "※ " + r["rule"], color="#ffe082", fontsize=10.5, ha="right",
+                    va="top" if r["up"] else "bottom", bbox=dict(facecolor=BG, edgecolor="#ffe082", alpha=.9, pad=2.5, lw=.8))
+    # 2) 점선: 확정선(노랑)·무효선(주황) + 뜻
     for lv in lines:
-        col = "#ffd54f" if lv["kind"] == "break_up" else "#ff9800"
-        ax.axhline(lv["low"], color=col, ls="--", lw=1.1)
-        ax.text(1, lv["low"], f" {lv['name']} {fmt(lv['low'])}", color=col, fontsize=8.5, va="bottom")
-    # 3) 다이버전스
-    note = []
+        up = lv["kind"] == "break_up"; col = "#ffd54f" if up else "#ff9800"
+        ax.axhline(lv["low"], color=col, ls="--", lw=1.4)
+        meaning = "1시간 종가로 넘으면 상승 확정" if up else "1시간 종가로 깨지면 깊은 하락"
+        ax.text(1, lv["low"], f" {fmt(lv['low'])} {lv['name']}\n {meaning}", color=col, fontsize=10.5, va="bottom", fontweight="bold",
+                bbox=dict(facecolor=BG, edgecolor="none", alpha=.7, pad=1))
+    # 3) 다이버전스: 하락=빨강, 상승=초록 (가격·RSI 둘 다 선 + RSI 칸에 이름)
     for dv in divs:
         i1, i2 = dv["i1"] - off, dv["i2"] - off
-        col = "#66bb6a" if "상승" in dv["kind"] else "#ef5350"; ls = "--" if dv["forming"] else "-"
-        note.append(f"{'형성 중 ' if dv['forming'] else ''}{dv['kind']}: {fmt(dv['p1'])}(RSI {dv['r1']:.0f}) → {fmt(dv['p2'])}(RSI {dv['r2']:.0f})")
-        if i1 < 0: continue
-        ax.plot([i1, i2], [dv["p1"], dv["p2"]], color=col, lw=2, ls=ls); ar.plot([i1, i2], [dv["r1"], dv["r2"]], color=col, lw=2, ls=ls)
-    if note: ax.text(1, y1, " 15분봉 " + "\n 15분봉 ".join(note), color="#ff8a80", fontsize=9, va="top")
+        if i2 < 0: continue
+        i1 = max(i1, 0)
+        bear = "하락" in dv["kind"]; col = "#ff1744" if bear else "#00e676"; ls = "--" if dv["forming"] else "-"
+        ax.plot([i1, i2], [dv["p1"], dv["p2"]], color=col, lw=3, ls=ls, solid_capstyle="round")
+        ar.plot([i1, i2], [dv["r1"], dv["r2"]], color=col, lw=3, ls=ls, solid_capstyle="round")
+        name = ("형성 중 " if dv["forming"] else "") + dv["kind"]
+        ar.text((i1 + i2) / 2, (max(dv["r1"], dv["r2"]) + 6) if bear else (min(dv["r1"], dv["r2"]) - 6), name, color=col, fontsize=11,
+                fontweight="bold", ha="center", va="bottom" if bear else "top", bbox=dict(facecolor=BG, edgecolor="none", alpha=.8, pad=1))
+        ax.text(i2, dv["p2"], f" {'↓' if bear else '↑'}", color=col, fontsize=14, fontweight="bold", va="bottom" if bear else "top")
     # 4) 지금 가격
-    ax.axhline(last, color="#4fc3f7", ls=":", lw=.8)
-    ax.text(N + 1, last, f" 지금 {fmt(last)}", color="#4fc3f7", fontsize=9.5, fontweight="bold", va="center",
-            bbox=dict(facecolor=BG, edgecolor="#4fc3f7", pad=1.5))
-    ar.plot(range(N), R, color="#4fc3f7", lw=1.3); ar.axhline(70, color="#ef5350", ls=":"); ar.axhline(30, color="#66bb6a", ls=":")
-    ar.text(N, R[-1], f" {R[-1]:.0f}", color="#4fc3f7", fontsize=10, fontweight="bold"); ar.set_ylim(10, 90); ar.set_ylabel("RSI(15분)", color="#4fc3f7")
-    ts = [dt.datetime.fromtimestamp(x[0] / 1000, KST) for x in d]; tk = list(range(0, N, 16))
-    ar.set_xticks(tk); ar.set_xticklabels([ts[i].strftime("%m/%d %H:%M") for i in tk])
+    ax.axhline(last, color="#4fc3f7", ls=":", lw=1)
+    ax.text(N + 1, last, f" 지금 {fmt(last)}", color="#4fc3f7", fontsize=12, fontweight="bold", va="center",
+            bbox=dict(facecolor=BG, edgecolor="#4fc3f7", pad=2))
+    ar.plot(range(N), R, color="#4fc3f7", lw=1.6); ar.axhline(70, color="#ef5350", ls=":"); ar.axhline(30, color="#66bb6a", ls=":")
+    ar.text(N + .5, R[-1], f" RSI {R[-1]:.0f}", color="#4fc3f7", fontsize=12, fontweight="bold", va="center")
+    ar.set_ylim(5, 95); ar.set_yticks([30, 50, 70])
+    ts = [dt.datetime.fromtimestamp(x[0] / 1000, KST) for x in d]; tk = list(range(0, N, 24))
+    ar.set_xticks(tk); ar.set_xticklabels([ts[i].strftime("%d일 %H:%M") for i in tk])
     ax.set_ylim(y0, y1); ax.set_xlim(-1, N + W + 1)
-    ax.set_title(f"{c} 15분봉 · {ts[-1]:%m/%d %H:%M} 마감 · {fmt(last)}  ({src})", color="#ffd54f", loc="left", fontsize=12)
-    plt.savefig(path, dpi=95, facecolor=BG, bbox_inches="tight"); plt.close()
+    ax.set_title(f"{c} 15분봉 · {ts[-1]:%m/%d %H:%M} · {fmt(last)}", color="#ffd54f", loc="left", fontsize=16, fontweight="bold")
+    plt.savefig(path, dpi=100, facecolor=BG, bbox_inches="tight"); plt.close()
 
 # ============ Claude ============
 SYSTEM = """너는 BTC·ETH 엘리엇 파동, 피보나치, RSI 다이버전스, 거래량, 청산 맵을 보는 분석가야. 감시 프로그램이 뭔가를 감지했을 때만 불려.
