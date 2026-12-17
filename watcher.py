@@ -1,0 +1,389 @@
+# -*- coding: utf-8 -*-
+"""
+BTC·ETH 15분 감시 프로그램 (알림 전용 — 주문은 절대 넣지 않음)
+15분마다:
+  1) 캔들(15분·1시간·4시간) + 미결제약정(OI) 받기
+  2) RSI 다이버전스(일반·히든, 형성 중 포함), 거래량, 핵심 자리, 4시간봉 큰 꼭짓점 변화 감지
+  3) 피보나치 + 청산 몰린 곳 + 파동 끝 자리가 겹치는 "반등/저항 확률 높은 자리"(네모칸) 계산
+  4) 감지된 게 있으면 그림 + Claude 판단 → ntfy 폰 알림
+"""
+import os, json, time, base64, datetime as dt, urllib.parse
+import requests
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from matplotlib import font_manager
+from matplotlib.patches import Rectangle
+
+COINS = ["BTC", "ETH"]
+MIN = {"15m": 15, "1H": 60, "4H": 240}
+MODEL = os.getenv("CLAUDE_MODEL", "claude-sonnet-5-5")
+MAX_AI_PER_DAY = int(os.getenv("MAX_AI_PER_DAY", "16"))   # 하루 Claude 호출 상한 (비용 상한)
+DRY = os.getenv("DRY_RUN") == "1"                         # 1이면 알림 안 보내고 화면에만 출력
+FORCE = os.getenv("FORCE_ALERT") == "1"                   # 1이면 감지 없어도 한 번 보내기 (시험용)
+STATE_F, LEVELS_F = "state.json", "levels.json"
+KST = dt.timezone(dt.timedelta(hours=9))
+UA = {"User-Agent": "wave-watcher/1.0"}
+def get(url, **p): return requests.get(url, params=p, headers=UA, timeout=15).json()
+
+# ============ 데이터 ============
+def _bybit(c, tf, n):
+    j = get("https://api.bybit.com/v5/market/kline", category="linear", symbol=f"{c}USDT", interval={"15m": "15", "1H": "60", "4H": "240"}[tf], limit=n)
+    return [[int(x[0]), *map(float, x[1:6])] for x in j["result"]["list"][::-1]]
+def _okx(c, tf, n):
+    j = get("https://www.okx.com/api/v5/market/candles", instId=f"{c}-USDT-SWAP", bar=tf, limit=n)
+    return [[int(x[0]), *map(float, x[1:6])] for x in j["data"][::-1]]
+def _binance(c, tf, n):
+    j = get("https://fapi.binance.com/fapi/v1/klines", symbol=f"{c}USDT", interval={"15m": "15m", "1H": "1h", "4H": "4h"}[tf], limit=n)
+    return [[int(x[0]), *map(float, x[1:6])] for x in j]
+def _coinbase(c, tf, n):
+    if tf == "4H":
+        h = _coinbase(c, "1H", 300); s = len(h) % 4
+        return [[g[0][0], g[0][1], max(x[2] for x in g), min(x[3] for x in g), g[-1][4], sum(x[5] for x in g)]
+                for g in (h[i:i + 4] for i in range(s, len(h), 4))]
+    j = get(f"https://api.exchange.coinbase.com/products/{c}-USD/candles", granularity={"15m": 900, "1H": 3600}[tf])
+    return [[int(x[0]) * 1000, x[3], x[2], x[1], x[4], x[5]] for x in sorted(j, key=lambda x: x[0])[-n:]]
+SOURCES = [("Bybit 선물", _bybit), ("OKX 선물", _okx), ("Binance 선물", _binance), ("Coinbase 현물", _coinbase)]
+
+def candles(c, tf, n=300):
+    """바이비트 선물 우선, 막히면 다음 거래소. 아직 안 끝난 마지막 봉은 뺌."""
+    for name, f in SOURCES:
+        try:
+            d = f(c, tf, n)
+            if len(d) > 60:
+                if d[-1][0] + MIN[tf] * 60_000 > time.time() * 1000: d = d[:-1]
+                return name, d
+        except Exception:
+            continue
+    raise RuntimeError(f"{c} {tf} 데이터를 못 받음")
+
+def open_interest(c, h1):
+    """1시간 미결제약정(USD) {시간ms: 값}. 바이비트 → OKX → 바이낸스 순."""
+    px = {x[0]: x[4] for x in h1}
+    try:
+        j = get("https://api.bybit.com/v5/market/open-interest", category="linear", symbol=f"{c}USDT", intervalTime="1h", limit=200)
+        o = {int(x["timestamp"]): float(x["openInterest"]) * px.get(int(x["timestamp"]), h1[-1][4]) for x in j["result"]["list"]}
+        if len(o) > 50: return "Bybit", o
+    except Exception: pass
+    try:
+        j = get("https://www.okx.com/api/v5/rubik/stat/contracts/open-interest-volume", ccy=c, period="1H")
+        o = {int(x[0]): float(x[1]) for x in j["data"]}
+        if len(o) > 50: return "OKX", o
+    except Exception: pass
+    try:
+        j = get("https://fapi.binance.com/futures/data/openInterestHist", symbol=f"{c}USDT", period="1h", limit=500)
+        o = {int(x["timestamp"]): float(x["sumOpenInterestValue"]) for x in j}
+        if len(o) > 50: return "Binance", o
+    except Exception: pass
+    return None, {}
+
+# ============ 계산 ============
+def rsi(cl, n=14):
+    out = [None] * len(cl); g = l = 0.0
+    for i in range(1, len(cl)):
+        ch = cl[i] - cl[i - 1]; up, dn = max(ch, 0), max(-ch, 0)
+        if i <= n: g += up / n; l += dn / n
+        else: g = (g * (n - 1) + up) / n; l = (l * (n - 1) + dn) / n
+        if i >= n: out[i] = 100 - 100 / (1 + g / l) if l else 100.0
+    return out
+
+def pivots(d, k=3):
+    H, L = [], []
+    for i in range(k, len(d) - k):
+        if d[i][2] == max(x[2] for x in d[i - k:i + k + 1]): H.append(i)
+        if d[i][3] == min(x[3] for x in d[i - k:i + k + 1]): L.append(i)
+    return H, L
+
+def divergences(d, R):
+    """확정된 마지막 두 꼭짓점 비교 + 지금 만들어지는 중(형성 중)인지"""
+    out = []; H, L = pivots(d); M = 2.0
+    def add(kind, a, b, p1, p2, forming=False):
+        out.append(dict(kind=kind, t=d[b][0], i1=a, i2=b, p1=p1, p2=p2, r1=round(R[a], 1), r2=round(R[b], 1), forming=forming))
+    if len(L) >= 2 and 5 <= L[-1] - L[-2] <= 80:
+        a, b = L[-2], L[-1]
+        if d[b][3] < d[a][3] and R[b] > R[a] + M: add("일반 상승 다이버전스", a, b, d[a][3], d[b][3])
+        if d[b][3] > d[a][3] and R[b] < R[a] - M: add("히든 상승 다이버전스", a, b, d[a][3], d[b][3])
+    if len(H) >= 2 and 5 <= H[-1] - H[-2] <= 80:
+        a, b = H[-2], H[-1]
+        if d[b][2] > d[a][2] and R[b] < R[a] - M: add("일반 하락 다이버전스", a, b, d[a][2], d[b][2])
+        if d[b][2] < d[a][2] and R[b] > R[a] + M: add("히든 하락 다이버전스", a, b, d[a][2], d[b][2])
+    i = len(d) - 1
+    if L and i - L[-1] >= 3:
+        a = L[-1]
+        if d[i][3] < d[a][3] and R[i] > R[a] + M: add("일반 상승 다이버전스", a, i, d[a][3], d[i][3], True)
+    if H and i - H[-1] >= 3:
+        a = H[-1]
+        if d[i][2] > d[a][2] and R[i] < R[a] - M: add("일반 하락 다이버전스", a, i, d[a][2], d[i][2], True)
+    return out
+
+def zigzag(d, th):
+    """th(예: 0.04=4%) 이상 반대로 움직인 확정 꼭짓점 [(인덱스, 가격, 'H'/'L')]"""
+    piv = []; mode = None; hi = (0, d[0][2]); lo = (0, d[0][3])
+    for i, x in enumerate(d):
+        if x[2] > hi[1]: hi = (i, x[2])
+        if x[3] < lo[1]: lo = (i, x[3])
+        if mode != "down" and x[3] < hi[1] * (1 - th) and hi[0] >= lo[0]:
+            piv.append((hi[0], hi[1], "H")); mode = "down"; lo = (i, x[3])
+        elif mode != "up" and x[2] > lo[1] * (1 + th) and lo[0] >= hi[0]:
+            piv.append((lo[0], lo[1], "L")); mode = "up"; hi = (i, x[2])
+    return piv
+
+def fib_levels(h1):
+    """1시간봉 4% 지그재그로 최근 다리를 찾고, 되돌림 + 'C=A' 같은 확장 자리 계산"""
+    z = zigzag(h1, 0.04); last = h1[-1][4]; out = []
+    if len(z) < 3: return out, z
+    p0, p1, p2 = z[-3], z[-2], z[-1]
+    if p2[2] == "H":       # 마지막 확정 = 고점 → 지금 내려가는 중: 직전 상승다리(p1→p2) 되돌림 = 지지 후보
+        lo, hi = p1[1], p2[1]
+        for r in (0.382, 0.5, 0.618, 0.786): out.append((hi - (hi - lo) * r, f"되돌림 {r}", "support"))
+        leg = p0[1] - p1[1]
+        for r, nm in ((0.618, "C=0.618A"), (1.0, "C=A"), (1.272, "C=1.272A")): out.append((hi - leg * r, nm, "support"))
+    else:                  # 마지막 확정 = 저점 → 지금 올라가는 중: 직전 하락다리(p1→p2) 되돌림 = 저항 후보
+        hi, lo = p1[1], p2[1]
+        for r in (0.382, 0.5, 0.618, 0.786): out.append((lo + (hi - lo) * r, f"되돌림 {r}", "resist"))
+        leg = p1[1] - p0[1]
+        for r, nm in ((0.618, "C=0.618A"), (1.0, "C=A"), (1.272, "C=1.272A")): out.append((lo + leg * r, nm, "resist"))
+    return [(p, n, k) for p, n, k in out if 0.75 * last < p < 1.3 * last], z
+
+def liq_map(h1, oi):
+    """OI가 늘 때 새로 들어온 포지션의 청산가를 레버리지별로 추정 (닿으면 제거). {가격구간: (롱청산$, 숏청산$)}"""
+    tiers = [(5, .15), (10, .30), (25, .30), (50, .15), (100, .10)]
+    pos = []; prev = None; last = h1[-1][4]; bw = last * 0.0025
+    for x in h1:
+        t, o, h, l, cl = x[0], x[1], x[2], x[3], x[4]
+        pos = [p for p in pos if not ((p[2] == "L" and l <= p[0]) or (p[2] == "S" and h >= p[0]))]
+        v = oi.get(t)
+        if v is None: continue
+        if prev is not None:
+            dlt = v - prev
+            if dlt > 0:
+                lf = .55 if cl >= o else .45; px = (o + cl) / 2
+                for lev, w in tiers:
+                    pos.append([px * (1 - .95 / lev), dlt * lf * w, "L"]); pos.append([px * (1 + .95 / lev), dlt * (1 - lf) * w, "S"])
+            elif dlt < 0 and prev > 0:
+                f = v / prev
+                for p in pos: p[1] *= f
+        prev = v
+    bins = {}
+    for p, s, side in pos:
+        if not (0.8 * last < p < 1.2 * last): continue
+        b = round(p / bw) * bw; L_, S_ = bins.get(b, (0, 0))
+        bins[b] = (L_ + s, S_) if side == "L" else (L_, S_ + s)
+    return bins, bw
+
+def confluence(last, fibs, bins, bw, levels):
+    """피보나치·청산·파동 자리가 가까이 겹치는 곳 = 네모칸 후보"""
+    cand = []   # (가격, 이름, 종류, 점수, 방향 +1=반등 -1=저항)
+    for p, n, k in fibs: cand.append((p, f"피보 {n}", "fib", 1.0, 1 if k == "support" else -1))
+    for lv in levels:
+        sd = {"support": 1, "resist": -1}.get(lv["kind"])
+        for p in sorted({lv["low"], lv["high"]}):
+            cand.append((p, f"파동 자리: {lv['name']}", "wave", 1.5, sd if sd else (1 if p < last else -1)))
+    if bins:
+        mx = max(max(a, b) for a, b in bins.values()) or 1
+        for b, (Lq, Sq) in bins.items():
+            if b < last * 1.003 and Lq > .35 * mx: cand.append((b, "롱 청산 몰림", "liq", 1.0 + Lq / mx, 1, Lq))
+            if b > last * .997 and Sq > .35 * mx: cand.append((b, "숏 청산 몰림", "liq", 1.0 + Sq / mx, -1, Sq))
+    cand.sort(key=lambda x: x[0]); tol = last * 0.006; groups = []
+    for c_ in cand:
+        if groups and c_[0] - groups[-1][-1][0] <= tol: groups[-1].append(c_)
+        else: groups.append([c_])
+    boxes = []
+    for g in groups:
+        kinds = {x[2] for x in g}; score = sum(x[3] for x in g)
+        if len(kinds) >= 2 and score >= 2.5:
+            lo, hi = min(x[0] for x in g), max(x[0] for x in g); pad = last * 0.0015; mid = (lo + hi) / 2
+            vote = sum(x[4] * x[3] for x in g)
+            side = ("반등" if vote > 0 else "저항") if lo - pad <= last <= hi + pad else ("반등" if mid < last else "저항")
+            why = sorted({x[1] for x in g if x[2] != "liq"})
+            for nm in ("롱 청산 몰림", "숏 청산 몰림"):
+                tot = sum(x[5] for x in g if x[1] == nm)
+                if tot: why.append(f"{nm} ≈{tot / 1e6:,.0f}백만$")
+            boxes.append(dict(lo=lo - pad, hi=hi + pad, side=side, score=round(score, 1), why=why, dist=round((mid / last - 1) * 100, 2)))
+    below = sorted([b for b in boxes if b["side"] == "반등"], key=lambda b: -b["hi"])[:2]
+    above = sorted([b for b in boxes if b["side"] == "저항"], key=lambda b: b["lo"])[:2]
+    return below + above
+
+def level_events(c, d, levels):
+    ev = []; last, prev = d[-1], d[-2]
+    for lv in levels:
+        lo, hi, k = lv["low"], lv["high"], lv["kind"]
+        if k in ("support", "resist"):
+            if last[3] <= hi and last[2] >= lo and not (prev[3] <= hi and prev[2] >= lo):
+                ev.append(dict(kind=f"핵심 자리 도착: {lv['name']}", key=f"lv-{lv['name']}"))
+        elif k == "break_up" and prev[4] <= hi < last[4]:
+            ev.append(dict(kind=f"15분 종가 돌파: {lv['name']} ({hi:,.0f}) → 파동 시나리오 바뀔 수 있음", key=f"up-{lv['name']}"))
+        elif k == "break_down" and prev[4] >= lo > last[4]:
+            ev.append(dict(kind=f"15분 종가 이탈: {lv['name']} ({lo:,.0f}) → 파동 시나리오 바뀔 수 있음", key=f"dn-{lv['name']}"))
+    return ev
+
+def volume_read(d):
+    """최근 거래량 해석: 반등/하락에 거래량이 붙었는지"""
+    v = [x[5] for x in d]; avg = sum(v[-24:-4]) / 20 or 1
+    r4 = sum(v[-4:]) / 4 / avg; move = (d[-1][4] / d[-5][4] - 1) * 100
+    last = d[-1]; r1 = v[-1] / avg
+    tr = sum(x[2] - x[3] for x in d[-15:-1]) / 14
+    txt = f"최근 1시간 거래량 평소의 {r4:.1f}배, 가격 {move:+.2f}%"
+    if r4 >= 2 and move > 0.4: txt += " → 거래량 실린 상승 (진짜 반등 가능성 ↑)"
+    elif r4 >= 2 and move < -0.4: txt += " → 거래량 실린 하락 (투매/청산 가능성)"
+    elif r4 < 0.8 and move > 0.4: txt += " → 거래량 없는 상승 (힘 약한 반등일 수 있음)"
+    ev = None
+    if r1 >= 3 and (last[2] - last[3]) >= 1.5 * tr:
+        ev = dict(kind=f"거래량 {r1:.1f}배 + 큰 캔들 ({'급등' if last[4] > last[1] else '급락'})", key=f"vol-{last[0]}")
+    return txt, round(r4, 2), ev
+
+# ============ 그림 ============
+def setup_font():
+    for name in ["Noto Sans CJK KR", "Noto Sans CJK JP", "NanumGothic", "Malgun Gothic"]:
+        if any(name in f.name for f in font_manager.fontManager.ttflist):
+            plt.rcParams["font.family"] = name; return
+
+def draw(c, src, d, R, divs, levels, fibs, bins, bw, boxes, path):
+    setup_font(); N = 120; off = len(d) - N; d = d[-N:]; R = R[-N:]
+    fig = plt.figure(figsize=(13, 9)); fig.patch.set_facecolor("#131722")
+    gs = fig.add_gridspec(2, 2, height_ratios=[3, 1], width_ratios=[5, 1], hspace=.05, wspace=.02)
+    ax = fig.add_subplot(gs[0, 0]); ar = fig.add_subplot(gs[1, 0], sharex=ax); al = fig.add_subplot(gs[0, 1], sharey=ax)
+    for a in (ax, ar, al): a.set_facecolor("#131722"); a.tick_params(colors="#aaa", labelsize=8); a.grid(color="#222")
+    for i, x in enumerate(d):
+        col = "#26a69a" if x[4] >= x[1] else "#ef5350"
+        ax.plot([i, i], [x[3], x[2]], color=col, lw=.8)
+        ax.bar(i, max(abs(x[4] - x[1]), (x[2] - x[3]) * .02 + 1e-9), bottom=min(x[1], x[4]), color=col, width=.7)
+    last = d[-1][4]; lo_p = min(x[3] for x in d); hi_p = max(x[2] for x in d)
+    for b in boxes: lo_p = min(lo_p, b["lo"]); hi_p = max(hi_p, b["hi"])
+    pad = (hi_p - lo_p) * .06; y0, y1 = lo_p - pad, hi_p + pad
+    for p, n, k in fibs:
+        if y0 < p < y1: ax.axhline(p, color="#ce93d8", ls=":", lw=.9); ax.text(N - 31, p, f"{n} {p:,.1f} ", color="#ce93d8", fontsize=7, va="center", ha="right")
+    for lv in levels:
+        col = {"support": "#66bb6a", "resist": "#ef5350", "break_up": "#ffd54f", "break_down": "#ffa726"}[lv["kind"]]
+        if lv["high"] < y0 or lv["low"] > y1: continue
+        if lv["low"] == lv["high"]: ax.axhline(lv["low"], color=col, ls="--", lw=1)
+        else: ax.axhspan(lv["low"], lv["high"], color=col, alpha=.10)
+        ax.text(1, lv["high"], f" {lv['name']}", color=col, fontsize=7.5, va="bottom")
+    for b in boxes:   # 네모칸 = 여러 근거가 겹친 자리
+        col = "#00e676" if b["side"] == "반등" else "#ff5252"
+        ax.add_patch(Rectangle((N - 30, b["lo"]), 33, b["hi"] - b["lo"], fill=False, ec=col, lw=2.2))
+        ax.text(N - 30, b["hi"] if b["side"] == "반등" else b["lo"], f"{b['side']} 확률 높은 자리 (근거 {len(b['why'])}개)",
+                color=col, fontsize=8.5, fontweight="bold", va="bottom" if b["side"] == "반등" else "top",
+                bbox=dict(facecolor="#131722", edgecolor="none", alpha=.85, pad=1))
+    for dv in divs:
+        i1, i2 = dv["i1"] - off, dv["i2"] - off
+        if i1 < 0: continue
+        col = "#66bb6a" if "상승" in dv["kind"] else "#ef5350"; ls = "--" if dv["forming"] else "-"
+        ax.plot([i1, i2], [dv["p1"], dv["p2"]], color=col, lw=2, ls=ls); ar.plot([i1, i2], [dv["r1"], dv["r2"]], color=col, lw=2, ls=ls)
+        ar.text(i2, dv["r2"], (" 형성 중: " if dv["forming"] else " ") + dv["kind"], color=col, fontsize=8, va="center")
+    ar.plot(range(N), R, color="#4fc3f7", lw=1.3); ar.axhline(70, color="#ef5350", ls=":"); ar.axhline(30, color="#66bb6a", ls=":")
+    ar.text(N - 1, R[-1], f" {R[-1]:.0f}", color="#4fc3f7", fontsize=9, fontweight="bold"); ar.set_ylim(10, 90); ar.set_ylabel("RSI", color="#4fc3f7")
+    if bins:   # 오른쪽 = 청산 맵
+        mx = max(max(a, b) for a, b in bins.values()) or 1
+        for p, (Lq, Sq) in bins.items():
+            if y0 < p < y1:
+                if Lq and p < last: al.barh(p, Lq / mx, height=bw * .9, color="#26a69a")
+                if Sq and p > last: al.barh(p, Sq / mx, height=bw * .9, color="#ef5350")
+    al.set_xticks([]); al.set_title("청산 맵(추정)\n초록=롱 · 빨강=숏", color="#aaa", fontsize=8); plt.setp(al.get_yticklabels(), visible=False)
+    ax.axhline(last, color="w", ls=":", lw=.8); ax.set_ylim(y0, y1); ax.set_xlim(-1, N + 4)
+    ts = [dt.datetime.fromtimestamp(x[0] / 1000, KST) for x in d]; tk = list(range(0, N, 16))
+    ar.set_xticks(tk); ar.set_xticklabels([ts[i].strftime("%m/%d %H:%M") for i in tk]); plt.setp(ax.get_xticklabels(), visible=False)
+    ax.set_title(f"{c} 15분봉 · {src} · {ts[-1]:%m/%d %H:%M} 마감 · {last:,.2f}", color="#ffd54f", loc="left", fontsize=11)
+    plt.savefig(path, dpi=90, facecolor="#131722", bbox_inches="tight"); plt.close()
+
+# ============ Claude ============
+SYSTEM = """너는 BTC·ETH 엘리엇 파동, 피보나치, RSI 다이버전스, 거래량, 청산 맵을 보는 분석가야. 감시 프로그램이 뭔가를 감지했을 때만 불려.
+규칙:
+- 한국어, 아주 짧고 쉽게(전체 600자 이내). 어려운 말은 풀어서.
+- 순서: ① 무슨 일(한 줄) ② 세부 파동 위치, 그리고 이번 일로 큰 시간봉 파동(4시간·일봉) 카운트가 바뀌는지 ③ 다이버전스: 떴는지/뜰 것 같은지 + 지켜볼 RSI 숫자 ④ 거래량 해석(진짜 반등/힘 없는 반등 등) ⑤ 네모칸(피보·청산·파동이 겹친 자리) 중 가장 중요한 1~2개와 이유 ⑥ 꼭 볼 가격 2~3개(꼬리 기준인지 15분·1시간·4시간 종가 기준인지) ⑦ 확률 2~3줄(합 100%)
+- 그림이 같이 와. 그림의 네모칸·RSI·청산 막대를 근거로 써.
+- 심리·뉴스 빼고 기술적으로만. 매수/매도 지시는 하지 마.
+- 마지막 줄: 파동 해석이라 틀릴 수 있고, 투자 조언이 아니에요."""
+
+def ask_claude(c, events, ctx, img_path):
+    key = os.getenv("ANTHROPIC_API_KEY")
+    if not key: return None
+    with open(img_path, "rb") as f: b64 = base64.b64encode(f.read()).decode()
+    user = f"{c} 감지된 일:\n- " + "\n- ".join(e["kind"] for e in events) + f"\n\n참고 데이터(JSON):\n{json.dumps(ctx, ensure_ascii=False)}"
+    body = {"model": MODEL, "max_tokens": 900, "system": SYSTEM, "messages": [{"role": "user", "content": [
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64}}, {"type": "text", "text": user}]}]}
+    r = requests.post("https://api.anthropic.com/v1/messages", json=body, timeout=120,
+                      headers={"x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json"})
+    r.raise_for_status()
+    return "".join(p.get("text", "") for p in r.json()["content"]).strip()
+
+# ============ 알림 ============
+def notify(title, msg, img_path):
+    topic = os.getenv("NTFY_TOPIC")
+    if DRY or not topic:
+        print("\n=== 알림(미전송) ===\n" + title + "\n" + msg); return
+    q = urllib.parse.urlencode({"title": title, "message": msg[:3800]})
+    with open(img_path, "rb") as f:
+        requests.put(f"https://ntfy.sh/{topic}?{q}", data=f, headers={"Filename": os.path.basename(img_path)}, timeout=30)
+
+# ============ 메인 ============
+def main():
+    st = json.load(open(STATE_F)) if os.path.exists(STATE_F) else {}
+    for k in ("seen", "ai", "big"): st.setdefault(k, {})
+    cfg = json.load(open(LEVELS_F))
+    now_ms = time.time() * 1000; today = dt.datetime.now(KST).strftime("%Y-%m-%d")
+    st["seen"] = {k: v for k, v in st["seen"].items() if now_ms - v < 3 * 86400_000}
+    for c in COINS:
+        levels = cfg.get(c, []); events = []; ctx = {"coin": c, "wave_context": cfg.get("wave_context", {}).get(c, "")}
+        src, d15 = candles(c, "15m"); _, h1 = candles(c, "1H"); _, h4 = candles(c, "4H", 200)
+        last = d15[-1][4]
+        # 1) 다이버전스 (15분·1시간)
+        divs15 = []
+        for tf, d in (("15m", d15), ("1H", h1)):
+            R = rsi([x[4] for x in d]); dv = divergences(d, R)
+            if tf == "15m": divs15, R15 = dv, R
+            ctx[f"rsi_{tf}"] = round(R[-1], 1)
+            for x in dv:
+                key = f"{c}-{tf}-{x['kind']}-{x['t']}-{'f' if x['forming'] else 'c'}"
+                if key not in st["seen"]:
+                    st["seen"][key] = now_ms
+                    events.append(dict(kind=f"{tf} {'형성 중 ' if x['forming'] else ''}{x['kind']} (가격 {x['p1']:,.1f}→{x['p2']:,.1f}, RSI {x['r1']}→{x['r2']})"))
+        # 2) 핵심 자리 / 파동 무효·확정선
+        for e in level_events(c, d15, levels):
+            k = f"{c}-{e['key']}"
+            if now_ms - st["seen"].get(k, 0) > 6 * 3600_000: st["seen"][k] = now_ms; events.append(e)
+        # 3) 거래량
+        vtxt, vr, ve = volume_read(d15); ctx["volume"] = vtxt
+        if ve and f"{c}-{ve['key']}" not in st["seen"]: st["seen"][f"{c}-{ve['key']}"] = now_ms; events.append(ve)
+        # 4) 4시간봉 큰 꼭짓점 (8% 이상) 새로 확정 = 큰 파동 변화
+        z4 = zigzag(h4, 0.08)
+        if z4:
+            p = z4[-1]; key = f"{p[2]}{h4[p[0]][0]}"
+            if st["big"].get(c) and st["big"][c] != key:
+                events.append(dict(kind=f"4시간봉 큰 {'고점' if p[2] == 'H' else '저점'} 확정 {p[1]:,.1f} → 큰 파동 카운트 점검 필요"))
+            st["big"][c] = key
+            ctx["big_pivots_4h"] = [[dt.datetime.fromtimestamp(h4[i][0] / 1000, KST).strftime("%m/%d %H시"), round(v, 1), t] for i, v, t in z4[-6:]]
+        # 5) 피보 + 청산 + 파동 자리 겹침 (네모칸)
+        fibs, z1 = fib_levels(h1)
+        osrc, oi = open_interest(c, h1)
+        bins, bw = liq_map(h1, oi) if oi else ({}, last * .0025)
+        boxes = confluence(last, fibs, bins, bw, levels)
+        ctx["fib"] = [[round(p, 1), n] for p, n, k in fibs]; ctx["boxes"] = boxes; ctx["oi_source"] = osrc or "없음(청산 맵 생략)"
+        ctx["pivots_1h"] = [[dt.datetime.fromtimestamp(h1[i][0] / 1000, KST).strftime("%m/%d %H시"), round(v, 1), t] for i, v, t in z1[-6:]]
+        ctx["recent_15m"] = [[dt.datetime.fromtimestamp(x[0] / 1000, KST).strftime("%H:%M"), x[2], x[3], x[4], round(x[5])] for x in d15[-16:]]
+        for b in boxes:   # 네모칸에 가까이 오면 알림 (0.4% 안)
+            if b["lo"] * .996 <= last <= b["hi"] * 1.004:
+                k = f"{c}-box-{round(b['lo'], -1)}"
+                if now_ms - st["seen"].get(k, 0) > 6 * 3600_000:
+                    st["seen"][k] = now_ms; events.append(dict(kind=f"{b['side']} 확률 높은 자리 도착 ({b['lo']:,.0f}~{b['hi']:,.0f}: " + ", ".join(b["why"])[:120] + ")"))
+        if FORCE and not events: events.append(dict(kind="시험 알림 (감지 없음)"))
+        if not events:
+            print(c, "새로 감지된 것 없음", f"{last:,.2f}"); continue
+        img = f"{c}_alert.png"
+        draw(c, src, d15, R15, divs15, levels, fibs, bins, bw, boxes, img)
+        msg = None
+        if st["ai"].get(today, 0) < MAX_AI_PER_DAY:
+            try:
+                msg = ask_claude(c, events, ctx, img)
+                if msg: st["ai"][today] = st["ai"].get(today, 0) + 1
+            except Exception as e: print("Claude 오류:", e)
+        if not msg:
+            msg = ("감지: " + " / ".join(e["kind"] for e in events) + f"\nRSI 15분 {ctx['rsi_15m']} · 1시간 {ctx['rsi_1H']}\n{vtxt}\n" +
+                   "\n".join(f"[{b['side']} 네모칸] {b['lo']:,.0f}~{b['hi']:,.0f}: " + ", ".join(b["why"]) for b in boxes) + "\n(AI 판단 없이 보낸 알림)")
+        notify(f"{c} {last:,.2f} | " + events[0]["kind"][:45], msg, img)
+    keep = (dt.datetime.now(KST) - dt.timedelta(days=7)).strftime("%Y-%m-%d")
+    st["ai"] = {k: v for k, v in st["ai"].items() if k >= keep}
+    json.dump(st, open(STATE_F, "w"), ensure_ascii=False, indent=0)
+
+if __name__ == "__main__":
+    main()
