@@ -52,10 +52,11 @@ canvas.ov{position:absolute;left:0;top:0;pointer-events:none;z-index:5}
 /* ================= 설정 ================= */
 const KST = 9 * 3600;                       // 축을 한국시간으로 보이게
 const LAYERS = [
-  ['wave', '파동 후보 자리', true], ['trend', '추세선', true], ['sr', '지지·저항', false], ['fvg', 'FVG', false], ['fake', '가짜 이탈', true],
+  ['count', '파동 카운트', true], ['path', '예상 경로', true], ['wave', '파동 후보 자리', true], ['trend', '추세선', true], ['sr', '지지·저항', false], ['fvg', 'FVG', false], ['fake', '가짜 이탈', true],
   ['div', '다이버전스', true], ['fib', '피보나치', false], ['zz', '파동 꼭짓점', false]
 ];
-const on = {}; LAYERS.forEach(([k, , v]) => on[k] = load('ly_' + k, v));
+const MOBILE = innerWidth < 700;   // 폰에서는 처음에 추세선·가짜 이탈을 꺼서 깔끔하게
+const on = {}; LAYERS.forEach(([k, , v]) => on[k] = load('ly_' + k, MOBILE && (k === 'trend' || k === 'fake') ? false : v));
 let COIN = load('coin', 'BTC'), TF = load('tf', '15');
 const C = { up: '#26a69a', dn: '#ef5350', res: '#ff5c8a', sup: '#2ee6a6', fvgU: '#4fc3f7', fvgD: '#ce93d8', fib: '#ffb74d', bull: '#00e676', bear: '#ff1744', txt: '#d1d4dc' };
 function load(k, d) { try { const v = localStorage.getItem('wv_' + k); return v === null ? d : JSON.parse(v) } catch (e) { return d } }
@@ -114,7 +115,7 @@ async function loadBars() {
     bars = Object.values(m).sort((a, b) => a[0] - b[0]).map(x => ({ time: +x[0] / 1000 + KST, open: +x[1], high: +x[2], low: +x[3], close: +x[4], vol: +x[5] }));
     src = 'OKX'; connectWS(true);
   }
-  cs.applyOptions({ priceFormat: { type: 'price', precision: COIN === 'BTC' ? 0 : 1, minMove: COIN === 'BTC' ? 1 : .1 } }); cs.setData(bars); recompute(); chart.timeScale().scrollToRealTime();
+  cs.applyOptions({ priceFormat: { type: 'price', precision: COIN === 'BTC' ? 0 : 1, minMove: COIN === 'BTC' ? 1 : .1 } }); cs.setData(bars); recompute(); { const n = bars.length, st = A.cnt && A.cnt.seq.length ? Math.max(0, A.cnt.seq[0].i - 10) : n - 150; chart.timeScale().setVisibleLogicalRange({ from: Math.max(st, n - 400), to: n + 45 }) }
   setStat(`${src} 실시간 연결`);
 }
 let src = '';
@@ -266,9 +267,44 @@ function recompute() {
     if (dn[0]) dn[0].rule = `꼬리는 OK · 종가 ${fmt(dn[0].lo)} 아래면 깊은 하락` + (dn[1] ? ` → 다음 ${fmt(dn[1].hi)}` : '');
     if (upw[0]) upw[0].rule = `종가 ${fmt(upw[0].hi)} 위면 돌파` + (upw[1] ? ` → 다음 ${fmt(upw[1].lo)}` : '');
   }
+  // ---- 파동 카운트 (자동: 1~5 충격파 규칙 검사, 안 맞으면 A-B-C) ----
+  A.cnt = null; A.path = null;
+  { const P = zw.slice(-14);
+    if (P.length >= 3) {
+      let iMax = 0, iMin = 0; P.forEach((p, k) => { if (p.p > P[iMax].p) iMax = k; if (p.p < P[iMin].p) iMin = k });
+      let s0 = Math.max(iMax, iMin); if (P.length - 1 - s0 < 2) s0 = Math.min(iMax, iMin);   // 가장 최근의 큰 고점·저점부터 셈
+      const seq = P.slice(s0), lab = Array(seq.length).fill(null); lab[0] = '시작';
+      const NUM = ['', '①', '②', '③', '④', '⑤'];
+      let st = 0;
+      while (st < seq.length - 1) {
+        const dir = seq[st].t === 'L' ? 1 : -1, base = seq[st].p; let ok = true, cnt = 0;
+        for (let w = 1; w <= 5 && st + w < seq.length; w++) { const q = seq[st + w].p;
+          if (w === 2 && dir * (q - base) <= 0) { ok = false; break }
+          if (w === 3 && dir * (q - seq[st + 1].p) <= 0) { ok = false; break }
+          if (w === 4 && dir * (q - seq[st + 1].p) <= 0) { ok = false; break }   // 4파는 1파 영역 침범 금지
+          cnt = w }
+        if (ok && cnt >= 1) { for (let w = 1; w <= cnt; w++) lab[st + w] = NUM[w];
+          if (cnt < 5) break;
+          for (let w = 0; w < 3 && st + 6 + w < seq.length; w++) lab[st + 6 + w] = 'ABC'[w];
+          if (st + 8 < seq.length - 1) st = st + 8; else break }
+        else { for (let w = 0; w < 3 && st + 1 + w < seq.length; w++) lab[st + 1 + w] = 'ABC'[w]; if (st + 3 < seq.length - 1) st = st + 3; else break }
+      }
+      const NEXT = { '시작': '①', '①': '②', '②': '③', '③': '④', '④': '⑤', '⑤': 'A', 'A': 'B', 'B': 'C', 'C': '①' };
+      let lastLab = null; for (let k = lab.length - 1; k >= 0; k--) if (lab[k]) { lastLab = lab[k]; break }
+      const nx = NEXT[lastLab] || '?', nx2 = NEXT[nx] || '?';
+      A.cnt = { seq, lab, nx, nx2 };
+      // 예상 경로: 지금 → 이번 파동 끝 후보 → 다음 파동
+      const lp = seq[seq.length - 1], falling = lp.t === 'H', ups = (A.wave || []).filter(w => w.up), dns = (A.wave || []).filter(w => !w.up);
+      const leg = Math.abs(lp.p - seq[seq.length - 2].p);
+      let t1 = falling ? (ups[0] ? ups[0].mid : lp.p - leg * .5) : (dns[0] ? dns[0].mid : lp.p + leg * .5);
+      if (falling ? t1 >= last : t1 <= last) t1 = falling ? last - a * 2 : last + a * 2;
+      let t2 = falling ? Math.max(lp.p, dns[0] ? dns[0].mid : lp.p) : Math.min(lp.p, ups[0] ? ups[0].mid : lp.p);
+      if (['②', '④', 'B'].includes(nx) || nx === '①') t2 = falling ? Math.max(lp.p + leg * .1, t2) : Math.min(lp.p - leg * .1, t2);
+      A.path = [{ i: n - 1, p: last, t: '' }, { i: n + 10, p: t1, t: `${nx} 끝?` }, { i: n + 34, p: t2, t: nx2 }];
+    } }
   // 정보 줄
   const r = R[n - 1];
-  document.getElementById('info').innerHTML = `${COIN} · ${{ '5': '5분', '15': '15분', '60': '1시간', '240': '4시간', 'D': '일봉' }[TF]} · ${src}<br>RSI ${r ? r.toFixed(0) : '-'}${A.div.length ? ' · ' + A.div.map(d => `<b style="color:${d.bull ? C.bull : C.bear}">${d.kind} 다이버전스</b>`).join(' · ') : ''}`;
+  document.getElementById('info').innerHTML = `${COIN} · ${{ '5': '5분', '15': '15분', '60': '1시간', '240': '4시간', 'D': '일봉' }[TF]} · ${src}<br>RSI ${r ? r.toFixed(0) : '-'}${A.div.length ? ' · ' + A.div.map(d => `<b style="color:${d.bull ? C.bull : C.bear}">${d.kind} 다이버전스</b>`).join(' · ') : ''}${A.cnt ? `<br><b style="color:#ffd54f">지금: ${A.cnt.nx} 진행 중?</b>` : ''}`;
   document.getElementById('price').textContent = fmt(last);
   dirty = true;
 }
@@ -322,6 +358,24 @@ function draw() {
       const p = p2.p - rg * r, y = Y(p); if (y == null) continue; const x0 = X(chart, p2.i) ?? 0;
       ctx.strokeStyle = C.fib + (r < 0 ? '66' : 'aa'); ctx.setLineDash([2, 3]); ctx.beginPath(); ctx.moveTo(x0, y); ctx.lineTo(xr, y); ctx.stroke(); ctx.setLineDash([]);
       label(ctx, x0 + 4, y, `${t} · ${fmt(p)}`, C.fib, 'left', 'middle', false) } }
+  // 파동 카운트
+  if (on.count && A.cnt) { const { seq, lab } = A.cnt;
+    ctx.strokeStyle = '#ffd54fcc'; ctx.lineWidth = 2; ctx.beginPath(); let f = true;
+    seq.forEach(p => { const x = X(chart, p.i), y = Y(p.p); if (x == null || y == null) return; f ? ctx.moveTo(x, y) : ctx.lineTo(x, y); f = false }); ctx.stroke();
+    const lp = seq[seq.length - 1], xl = X(chart, lp.i), yl = Y(lp.p), xn = X(chart, n - 1), yn = Y(A.last);
+    if (xl != null && xn != null) { ctx.setLineDash([5, 4]); ctx.beginPath(); ctx.moveTo(xl, yl); ctx.lineTo(xn, yn); ctx.stroke(); ctx.setLineDash([]) }
+    ctx.lineWidth = 1;
+    seq.forEach((p, k) => { if (!lab[k]) return; const x = X(chart, p.i), y = Y(p.p); if (x == null || y == null) return;
+      const top = p.t === 'H', abc = 'ABC'.includes(lab[k]), col = lab[k] === '시작' ? '#ff9800' : abc ? '#ff8a80' : '#ffd54f';
+      ctx.fillStyle = col; ctx.beginPath(); ctx.arc(x, y, 4, 0, 7); ctx.fill();
+      ctx.font = 'bold 16px -apple-system,"Noto Sans KR",sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = top ? 'bottom' : 'top';
+      ctx.lineWidth = 4; ctx.strokeStyle = '#131722'; ctx.strokeText(lab[k], x, top ? y - 8 : y + 8); ctx.fillText(lab[k], x, top ? y - 8 : y + 8); ctx.lineWidth = 1;
+      ctx.font = 'bold 11px sans-serif'; ctx.fillStyle = '#cfd3dc'; ctx.fillText(fmt(p.p), x, top ? y - 26 : y + 26) }); }
+  // 예상 경로
+  if (on.path && A.path) { ctx.strokeStyle = '#ffd54f'; ctx.lineWidth = 2.5; ctx.setLineDash([8, 6]); ctx.beginPath(); let f = true;
+    A.path.forEach(p => { const x = X(chart, p.i), y = Y(p.p); if (x == null || y == null) return; f ? ctx.moveTo(x, y) : ctx.lineTo(x, y); f = false }); ctx.stroke(); ctx.setLineDash([]); ctx.lineWidth = 1;
+    A.path.slice(1).forEach(p => { const x = X(chart, p.i), y = Y(p.p); if (x == null || y == null) return; ctx.fillStyle = '#ffd54f'; ctx.beginPath(); ctx.arc(x, y, 5, 0, 7); ctx.fill();
+      label(ctx, x, y + (p.p < A.last ? 14 : -14), `${p.t} ${fmt(p.p)}`, '#ffd54f', 'center', p.p < A.last ? 'top' : 'bottom') }) }
   // 파동 꼭짓점
   if (on.zz && A.zz && A.zz.length > 1) { ctx.strokeStyle = '#ffd54f'; ctx.lineWidth = 1.5; ctx.beginPath();
     A.zz.forEach((p, k) => { const x = X(chart, p.i), y = Y(p.p); if (x == null || y == null) return; k ? ctx.lineTo(x, y) : ctx.moveTo(x, y) }); ctx.stroke(); ctx.lineWidth = 1;
