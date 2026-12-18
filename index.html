@@ -4,6 +4,14 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
 <title>파동 자동 차트</title>
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="icon" href="icon-192.png">
+<meta name="theme-color" content="#131722">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="파동차트">
 <script src="https://cdn.jsdelivr.net/npm/lightweight-charts@4.1.3/dist/lightweight-charts.standalone.production.js"></script>
 <style>
 :root{--bg:#131722;--panel:#1c2030;--line:#2a2e39;--txt:#d1d4dc;--dim:#8a8f9c;--acc:#ffd54f;--up:#26a69a;--dn:#ef5350}
@@ -44,7 +52,7 @@ canvas.ov{position:absolute;left:0;top:0;pointer-events:none;z-index:5}
 /* ================= 설정 ================= */
 const KST = 9 * 3600;                       // 축을 한국시간으로 보이게
 const LAYERS = [
-  ['trend', '추세선', true], ['sr', '지지·저항', true], ['fvg', 'FVG', true], ['fake', '가짜 이탈', true],
+  ['wave', '파동 후보 자리', true], ['trend', '추세선', true], ['sr', '지지·저항', false], ['fvg', 'FVG', false], ['fake', '가짜 이탈', true],
   ['div', '다이버전스', true], ['fib', '피보나치', false], ['zz', '파동 꼭짓점', false]
 ];
 const on = {}; LAYERS.forEach(([k, , v]) => on[k] = load('ly_' + k, v));
@@ -57,13 +65,13 @@ function save(k, v) { try { localStorage.setItem('wv_' + k, JSON.stringify(v)) }
 const opt = (h) => ({
   layout: { background: { color: '#131722' }, textColor: '#b2b5be', fontSize: 12 },
   grid: { vertLines: { color: '#1e222d' }, horzLines: { color: '#1e222d' } },
-  rightPriceScale: { borderColor: '#2a2e39', minimumWidth: 72 }, timeScale: { borderColor: '#2a2e39', timeVisible: true, rightOffset: 22, barSpacing: 5 },
+  rightPriceScale: { borderColor: '#2a2e39', minimumWidth: 72 }, timeScale: { borderColor: '#2a2e39', timeVisible: true, rightOffset: 45, barSpacing: 5 },
   crosshair: { mode: 0 }, handleScale: { axisPressedMouseMove: { time: true, price: true } }
 });
 const mainEl = document.getElementById('main'), rsiEl = document.getElementById('rsi');
 const chart = LightweightCharts.createChart(mainEl, opt());
 const cs = chart.addCandlestickSeries({ upColor: C.up, downColor: C.dn, borderVisible: false, wickUpColor: C.up, wickDownColor: C.dn });
-const rchart = LightweightCharts.createChart(rsiEl, { ...opt(), timeScale: { visible: false, rightOffset: 22, barSpacing: 5 } });
+const rchart = LightweightCharts.createChart(rsiEl, { ...opt(), timeScale: { visible: false, rightOffset: 45, barSpacing: 5 } });
 const rs = rchart.addLineSeries({ color: '#4fc3f7', lineWidth: 2, priceFormat: { type: 'price', precision: 0, minMove: 1 }, priceLineVisible: false, lastValueVisible: true });
 [70, 30].forEach(v => rs.createPriceLine({ price: v, color: v > 50 ? '#ef535088' : '#26a69a88', lineStyle: 2, lineWidth: 1, axisLabelVisible: false }));
 rchart.priceScale('right').applyOptions({ scaleMargins: { top: .08, bottom: .08 } });
@@ -171,7 +179,8 @@ function recompute() {
   pts.sort((x, y) => x.p - y.p);
   const cl2 = [];
   for (const q of pts) { const g = cl2[cl2.length - 1]; if (g && q.p - g.lo <= a * .8) { g.hi = q.p; g.n++; g.last = Math.max(g.last, q.i) } else cl2.push({ lo: q.p, hi: q.p, n: 1, last: q.i }) }
-  A.sr = cl2.filter(g => g.n >= 2 && g.last > n - 400).map(g => ({ ...g, mid: (g.lo + g.hi) / 2 }))
+  A.srAll = cl2.filter(g => g.n >= 2 && g.last > n - 400).map(g => ({ ...g, mid: (g.lo + g.hi) / 2 }));
+  A.sr = A.srAll
     .filter(g => Math.abs(g.mid - last) < a * 25).sort((x, y) => Math.abs(x.mid - last) - Math.abs(y.mid - last)).slice(0, 4);
   // ---- 추세선 ----
   A.tl = [];
@@ -212,7 +221,7 @@ function recompute() {
     for (let k = i + 1; k < n; k++) { const f = g.up ? (g.top - bars[k].low) / (g.top - g.bot) : (bars[k].high - g.bot) / (g.top - g.bot); fill = Math.max(fill, f); if (fill >= 1) break }
     if (fill < 1) { g.fill = Math.max(0, fill); A.fvg.push(g) }
   }
-  A.fvg = A.fvg.filter(g => Math.abs((g.top + g.bot) / 2 - last) < a * 15).sort((x, y) => Math.abs((x.top + x.bot) / 2 - last) - Math.abs((y.top + y.bot) / 2 - last)).slice(0, 4);
+  A.fvg = A.fvg.filter(g => Math.abs((g.top + g.bot) / 2 - last) < a * 15).sort((x, y) => Math.abs((x.top + x.bot) / 2 - last) - Math.abs((y.top + y.bot) / 2 - last)).slice(0, 3);
   // ---- 다이버전스 (RSI 꼭짓점) ----
   A.div = []; const P3 = piv(bars, 3);
   const chk = (idx, low) => { const c = idx.filter(i => i > n - 150); if (c.length < 2) return;
@@ -226,6 +235,37 @@ function recompute() {
   // ---- 피보 / 파동 꼭짓점 ----
   const zz = zigzag(bars, at.map(v => v * 4)); A.zz = zz.filter(p => p.i > n - 300);
   if (zz.length >= 2) { const p1 = zz[zz.length - 2], p2 = zz[zz.length - 1]; A.fib = { p1, p2 } } else A.fib = null;
+  // ---- 파동 후보 자리: 피보 되돌림 + C=A 확장 + 전 고점·저점 + 지지·저항이 겹치는 곳 ----
+  A.wave = [];
+  const zw = zigzag(bars, at.map(v => v * 6));
+  if (zw.length >= 3) { const zz = zw;
+    const p0 = zz[zz.length - 3], p1 = zz[zz.length - 2], p2 = zz[zz.length - 1], c = [];
+    const falling = p2.t === 'H';               // 마지막 꼭짓점이 고점이면 지금은 내려오는 중
+    const leg = Math.abs(p2.p - p1.p), legA = Math.abs(p1.p - p0.p), sg = falling ? -1 : 1;
+    for (const r of [.382, .5, .618, .786]) c.push({ p: p2.p + sg * leg * r, s: 'fib', t: r + '' });
+    for (const [k, t] of [[.618, 'C=0.618A'], [1, 'C=A'], [1.272, 'C=1.27A']]) c.push({ p: p2.p + sg * legA * k, s: 'ext', t });
+    { // 큰 흐름 피보: 최근 300봉 최고·최저
+      let hiI = n - 300 < 0 ? 0 : n - 300, loI = hiI; for (let k = hiI; k < n; k++) { if (bars[k].high > bars[hiI].high) hiI = k; if (bars[k].low < bars[loI].low) loI = k }
+      const H = bars[hiI].high, Lw = bars[loI].low, down = hiI < loI;
+      for (const r of [.382, .5, .618, .786]) c.push({ p: down ? Lw + (H - Lw) * r : H - (H - Lw) * r, s: 'fib', t: '큰 ' + r }) }
+    zz.slice(-12, -1).forEach(q => c.push({ p: q.p, s: 'swing', t: q.t === 'H' ? '전 고점' : '전 저점' }));
+    (A.srAll || []).forEach(g => c.push({ p: g.mid, s: 'sr', t: `${g.mid > last ? '저항' : '지지'}${g.n}회` }));
+    c.sort((x, y) => x.p - y.p);
+    const tol = a * .7, grp = [];
+    for (const q of c) { const g = grp[grp.length - 1]; if (g && q.p - g[0].p <= tol) g.push(q); else grp.push([q]) }
+    for (const g of grp) {
+      const kinds = new Set(g.map(q => q.s)); if (kinds.size < 2 || !(kinds.has('fib') || kinds.has('ext'))) continue;
+      const lo = Math.min(...g.map(q => q.p)) - a * .12, hi = Math.max(...g.map(q => q.p)) + a * .12, mid = (lo + hi) / 2;
+      if (lo < last && hi > last) continue;     // 지금 가격이 안에 있으면 건너뜀
+      const why = [...new Set(g.map(q => q.s === 'fib' ? q.t : q.t))].slice(0, 4).join(' + ');
+      A.wave.push({ lo, hi, mid, up: mid < last, why, score: kinds.size * 10 + g.length });
+    }
+    const dn = A.wave.filter(w => w.up).sort((x, y) => y.mid - x.mid).slice(0, 2), upw = A.wave.filter(w => !w.up).sort((x, y) => x.mid - y.mid).slice(0, 2);
+    A.wave = dn.concat(upw); A.waveDir = falling;
+    // 가까운 자리 규칙 문장
+    if (dn[0]) dn[0].rule = `꼬리는 OK · 종가 ${fmt(dn[0].lo)} 아래면 깊은 하락` + (dn[1] ? ` → 다음 ${fmt(dn[1].hi)}` : '');
+    if (upw[0]) upw[0].rule = `종가 ${fmt(upw[0].hi)} 위면 돌파` + (upw[1] ? ` → 다음 ${fmt(upw[1].lo)}` : '');
+  }
   // 정보 줄
   const r = R[n - 1];
   document.getElementById('info').innerHTML = `${COIN} · ${{ '5': '5분', '15': '15분', '60': '1시간', '240': '4시간', 'D': '일봉' }[TF]} · ${src}<br>RSI ${r ? r.toFixed(0) : '-'}${A.div.length ? ' · ' + A.div.map(d => `<b style="color:${d.bull ? C.bull : C.bear}">${d.kind} 다이버전스</b>`).join(' · ') : ''}`;
@@ -255,6 +295,14 @@ function draw() {
   placed = []; PW = pw;
   ctx.save(); ctx.beginPath(); ctx.rect(0, 0, pw, Hh); ctx.clip();
   const xr = pw - 4;
+  // 파동 후보 자리 (네모칸 + 이름·가격 + 규칙)
+  if (on.wave && A.wave) { const xs = X(chart, n - 1) ?? pw * .7, x0 = Math.min(xs + 6, xr - 150);
+    for (const w of A.wave) { const col = w.up ? '#00e676' : '#ff5252', y1 = Y(w.hi), y2 = Y(w.lo); if (y1 == null || y2 == null) continue;
+      ctx.fillStyle = col + '30'; ctx.fillRect(x0, y1, xr - x0, Math.max(3, y2 - y1)); ctx.strokeStyle = col; ctx.lineWidth = 2; ctx.strokeRect(x0, y1, xr - x0, Math.max(3, y2 - y1)); ctx.lineWidth = 1;
+      const ym = (y1 + y2) / 2;
+      label(ctx, xr, ym - 10, `${w.up ? '반등' : '저항'} 후보 ${fmt(w.lo)}~${fmt(w.hi)}`, col, 'right');
+      label(ctx, xr, ym + 10, w.why + ' 겹침', col, 'right');
+      if (w.rule) label(ctx, xr, w.up ? y2 + 12 : y1 - 12, '※ ' + w.rule, '#ffe082', 'right', w.up ? 'top' : 'bottom') } }
   // 지지·저항 구간
   if (on.sr && A.sr) for (const g of A.sr) {
     const isRes = g.mid > A.last, col = isRes ? C.res : C.sup, pad = A.at[n - 1] * .15;
@@ -315,6 +363,7 @@ LAYERS.forEach(([k, name]) => { const b = document.createElement('button'); b.cl
 function pick(id, attr, val, fn) { document.querySelectorAll(`#${id} button`).forEach(b => { b.classList.toggle('on', b.dataset[attr] === val); b.onclick = () => fn(b.dataset[attr]) }) }
 function reload() { clearInterval(poll); if (ws) { ws.onclose = null; ws.close(); ws = null } pick('coins', 'c', COIN, c => { COIN = c; save('coin', c); reload() }); pick('tfs', 't', TF, t => { TF = t; save('tf', t); reload() }); loadBars() }
 fit(); reload(); requestAnimationFrame(draw);
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 document.addEventListener('visibilitychange', () => { if (!document.hidden) reload() });  // 폰에서 다시 열면 따라잡기
 </script>
 </body>
