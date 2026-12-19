@@ -53,7 +53,7 @@ canvas.ov{position:absolute;left:0;top:0;pointer-events:none;z-index:5}
 const KST = 9 * 3600;                       // 축을 한국시간으로 보이게
 const LAYERS = [
   ['count', '파동 카운트', true], ['path', '예상 경로', true], ['wave', '파동 후보 자리', true], ['trend', '추세선', true], ['sr', '지지·저항', false], ['fvg', 'FVG', false], ['fake', '가짜 이탈', true],
-  ['div', '다이버전스', true], ['fib', '피보나치', false], ['zz', '파동 꼭짓점', false]
+  ['div', '다이버전스', true], ['fib', '피보나치', false], ['zz', '파동 꼭짓점', false], ['ch', '평행 채널', false]
 ];
 const MOBILE = innerWidth < 700;   // 폰에서는 처음에 추세선·가짜 이탈을 꺼서 깔끔하게
 const on = {}; LAYERS.forEach(([k, , v]) => on[k] = load('ly_' + k, MOBILE && (k === 'trend' || k === 'fake') ? false : v));
@@ -267,10 +267,25 @@ function recompute() {
     if (dn[0]) dn[0].rule = `꼬리는 OK · 종가 ${fmt(dn[0].lo)} 아래면 깊은 하락` + (dn[1] ? ` → 다음 ${fmt(dn[1].hi)}` : '');
     if (upw[0]) upw[0].rule = `종가 ${fmt(upw[0].hi)} 위면 돌파` + (upw[1] ? ` → 다음 ${fmt(upw[1].lo)}` : '');
   }
+  // ---- 평행 채널 (꼬리 기준): 큰 고점·저점에서 꼬리 두 개를 잇고, 반대쪽 끝 꼬리로 평행 복사 ----
+  A.ch = null;
+  { const s0 = Math.max(0, n - 150), m = n - s0; let ih = s0, il = s0;
+    for (let k = s0; k < n; k++) { if (bars[k].high > bars[ih].high) ih = k; if (bars[k].low < bars[il].low) il = k }
+    const g = Math.max(8, Math.floor(m * .15)), up = (ih > il && il < n - 12) || ih >= n - 12;
+    const i = up ? il : ih, src = k => up ? bars[k].low : bars[k].high, opp = k => up ? bars[k].high : bars[k].low;
+    const ext = (k, f) => { for (let q = Math.max(0, k - 3); q <= Math.min(n - 1, k + 3); q++) if (f(src(q), src(k))) return false; return true };
+    let js = []; for (let k = i + g; k < n - 2; k++) if (ext(k, up ? (a2, b2) => a2 < b2 : (a2, b2) => a2 > b2)) js.push(k);
+    if (!js.length) for (let k = i + 5; k < n - 2; k++) js.push(k);
+    if (js.length) {
+      const sl = k => (src(k) - src(i)) / (k - i); let j = js[0];
+      for (const k of js) if (up ? sl(k) < sl(j) : sl(k) > sl(j)) j = k;
+      const kk = sl(j); let off = 0, t3 = i;
+      for (let k = i; k < n; k++) { const d2 = opp(k) - (src(i) + kk * (k - i)); if (up ? d2 > off : d2 < off) { off = d2; t3 = k } }
+      A.ch = { up, i, p: src(i), j, pj: src(j), k: kk, off, t3, p3: opp(t3) } } }
   // ---- 파동 카운트 (자동: 1~5 충격파 규칙 검사, 안 맞으면 A-B-C) ----
   A.cnt = null; A.path = null;
-  { const P = zw.slice(-14);
-    if (P.length >= 3) {
+  const countOf = (zwX) => { const P = zwX.slice(-14); if (P.length < 3) return null;
+
       let iMax = 0, iMin = 0; P.forEach((p, k) => { if (p.p > P[iMax].p) iMax = k; if (p.p < P[iMin].p) iMin = k });
       let s0 = Math.max(iMax, iMin); if (P.length - 1 - s0 < 2) s0 = Math.min(iMax, iMin);   // 가장 최근의 큰 고점·저점부터 셈
       const seq = P.slice(s0), lab = Array(seq.length).fill(null); lab[0] = '시작';
@@ -283,12 +298,21 @@ function recompute() {
           if (w === 3 && dir * (q - seq[st + 1].p) <= 0) { ok = false; break }
           if (w === 4 && dir * (q - seq[st + 1].p) <= 0) { ok = false; break }   // 4파는 1파 영역 침범 금지
           cnt = w }
+        // 지금 가격까지 검사: 마지막 구간이면, 시작점을 넘거나(③ 뒤) ① 영역에 들어오면 이 충격파 카운트는 틀림
+        if (ok && cnt >= 1 && st + cnt === seq.length - 1) {
+          if (dir * (last - base) <= 0) ok = false;
+          if (cnt === 3 && dir * (last - seq[st + 1].p) <= 0) ok = false;
+        }
         if (ok && cnt >= 1) { for (let w = 1; w <= cnt; w++) lab[st + w] = NUM[w];
           if (cnt < 5) break;
           for (let w = 0; w < 3 && st + 6 + w < seq.length; w++) lab[st + 6 + w] = 'ABC'[w];
           if (st + 8 < seq.length - 1) st = st + 8; else break }
         else { for (let w = 0; w < 3 && st + 1 + w < seq.length; w++) lab[st + 1 + w] = 'ABC'[w]; if (st + 3 < seq.length - 1) st = st + 3; else break }
       }
+      return { seq, lab, clean: lab.length > 2 && !lab.includes('A') && lab[2] === '②' } };
+  { let best = countOf(zw);   // 작은 꼭짓점 때문에 ABC 범벅이 되면, 더 큰 꼭짓점으로 다시 세어 깔끔한 카운트를 고름
+    if (best && !best.clean) for (const mul of [9, 13, 18]) { const c2 = countOf(zigzag(bars, at.map(v => v * mul))); if (c2 && c2.clean) { best = c2; break } }
+    if (best) { const { seq, lab } = best;
       const NEXT = { '시작': '①', '①': '②', '②': '③', '③': '④', '④': '⑤', '⑤': 'A', 'A': 'B', 'B': 'C', 'C': '①' };
       let lastLab = null; for (let k = lab.length - 1; k >= 0; k--) if (lab[k]) { lastLab = lab[k]; break }
       const nx = NEXT[lastLab] || '?', nx2 = NEXT[nx] || '?';
@@ -300,6 +324,8 @@ function recompute() {
       if (falling ? t1 >= last : t1 <= last) t1 = falling ? last - a * 2 : last + a * 2;
       let t2 = falling ? Math.max(lp.p, dns[0] ? dns[0].mid : lp.p) : Math.min(lp.p, ups[0] ? ups[0].mid : lp.p);
       if (['②', '④', 'B'].includes(nx) || nx === '①') t2 = falling ? Math.max(lp.p + leg * .1, t2) : Math.min(lp.p - leg * .1, t2);
+      { const lo2 = lp.p + (t1 - lp.p) * .2, hi2 = lp.p + (t1 - lp.p) * .8;   // 다음 파동은 이번 파동 시작점을 넘지 않게 (20~80% 되돌림 안)
+        t2 = falling ? Math.min(Math.max(t2, hi2), lo2) : Math.max(Math.min(t2, hi2), lo2) }
       A.path = [{ i: n - 1, p: last, t: '' }, { i: n + 10, p: t1, t: `${nx} 끝?` }, { i: n + 34, p: t2, t: nx2 }];
     } }
   // 정보 줄
@@ -380,6 +406,16 @@ function draw() {
   if (on.zz && A.zz && A.zz.length > 1) { ctx.strokeStyle = '#ffd54f'; ctx.lineWidth = 1.5; ctx.beginPath();
     A.zz.forEach((p, k) => { const x = X(chart, p.i), y = Y(p.p); if (x == null || y == null) return; k ? ctx.lineTo(x, y) : ctx.moveTo(x, y) }); ctx.stroke(); ctx.lineWidth = 1;
     A.zz.forEach(p => { const x = X(chart, p.i), y = Y(p.p); if (x == null || y == null) return; ctx.fillStyle = '#ffd54f'; ctx.font = 'bold 11px sans-serif'; ctx.textAlign = 'center'; ctx.fillText(fmt(p.p), x, p.t === 'H' ? y - 8 : y + 14) }) }
+  // 평행 채널
+  if (on.ch && A.ch) { const c = A.ch, e = n + 15, f = (k, o) => c.p + c.k * (k - c.i) + o;
+    const main = c.up ? '#00e676' : '#ffa726', par = c.up ? '#ef5350' : '#00e676';
+    for (const [o, col, dash, w, nm] of [[0, main, [], 2.2, '기본 빗각'], [c.off, par, [7, 5], 2.2, '평행 빗각'], [c.off / 2, '#80deea', [2, 4], 1.3, '중단']]) {
+      const x1 = X(chart, c.i), y1 = Y(f(c.i, o)), x2 = X(chart, e), y2 = Y(f(e, o)); if (x1 == null || y1 == null || x2 == null || y2 == null) continue;
+      ctx.strokeStyle = col; ctx.lineWidth = w; ctx.setLineDash(dash); ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke(); ctx.setLineDash([]); ctx.lineWidth = 1;
+      label(ctx, X(chart, n + 2), Y(f(n - 1, o)), `${nm} ${fmt(f(n - 1, o))}`, col) }
+    for (const [i, p, col, t] of [[c.i, c.p, main, '1'], [c.j, c.pj, main, '2'], [c.t3, c.p3, par, '평행 기준']]) { const x = X(chart, i), y = Y(p); if (x == null || y == null) continue;
+      ctx.fillStyle = col; ctx.beginPath(); ctx.arc(x, y, 4.5, 0, 7); ctx.fill(); ctx.font = 'bold 12px sans-serif'; ctx.textAlign = 'center';
+      const below = (t === '평행 기준') !== c.up; ctx.fillText(t, x, below ? y + 17 : y - 9) } }
   // 추세선 + 가짜 이탈
   if (on.trend && A.tl) for (const t of A.tl) {
     const col = t.res ? C.res : C.sup, endI = t.broken ? t.broken + 6 : n + 15;
