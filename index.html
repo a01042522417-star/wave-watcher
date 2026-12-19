@@ -100,7 +100,38 @@ addEventListener('resize', fit);
 /* ================= 데이터 ================= */
 let bars = [], R = [], A = {}, ws = null, dirty = true, poll = null;
 const sym = () => COIN + 'USDT';
-async function loadBars() {
+async function getBars(tf) {   // 바이비트 → 안 되면 OKX
+  try {
+    const j = await (await fetch(`https://api.bybit.com/v5/market/kline?category=linear&symbol=${sym()}&interval=${tf}&limit=1000`)).json();
+    return j.result.list.reverse().map(x => ({ time: +x[0] / 1000 + KST, open: +x[1], high: +x[2], low: +x[3], close: +x[4] }));
+  } catch (e) {
+    const bar = { '5': '5m', '15': '15m', '60': '1H', '240': '4H', 'D': '1Dutc' }[tf];
+    const j = await (await fetch(`https://www.okx.com/api/v5/market/candles?instId=${COIN}-USDT-SWAP&bar=${bar}&limit=300`)).json();
+    return (j.data || []).reverse().map(x => ({ time: +x[0] / 1000 + KST, open: +x[1], high: +x[2], low: +x[3], close: +x[4] }));
+  }
+}
+function fvgOf(b, minGap) {   // 안 채워진 FVG 전부 (채움 % 포함)
+  const out = [];
+  for (let i = 2; i < b.length; i++) {
+    const b0 = b[i - 2], b2 = b[i]; let g = null;
+    if (b2.low > b0.high && b2.low - b0.high > minGap) g = { up: true, top: b2.low, bot: b0.high };
+    if (b2.high < b0.low && b0.low - b2.high > minGap) g = { up: false, top: b0.low, bot: b2.high };
+    if (!g) continue; g.i = i - 1; g.t = b[i - 1].time; let fill = 0;
+    for (let k = i + 1; k < b.length; k++) { const f = g.up ? (g.top - b[k].low) / (g.top - g.bot) : (b[k].high - g.bot) / (g.top - g.bot); fill = Math.max(fill, f); if (fill >= 1) break }
+    if (fill < 1) { g.fill = Math.max(0, fill); out.push(g) }
+  }
+  return out;
+}
+let HTF = [], htfKey = '';
+async function loadHTF() {   // 큰 시간봉 FVG도 작은 시간봉에 같이 보여주기
+  const key = COIN + TF; htfKey = key; const acc = [];
+  const ups = { '5': ['15', '60', '240'], '15': ['60', '240'], '60': ['240', 'D'], '240': ['D'], 'D': [] }[TF] || [];
+  for (const tf of ups) { try { const b = await getBars(tf); if (htfKey !== key) return;
+    const at = atr(b), g = fvgOf(b, at[b.length - 1] * .3), nm = { '15': '15분', '60': '1시간', '240': '4시간', 'D': '일봉' }[tf];
+    g.forEach(x => { x.tf = nm; acc.push(x) }); } catch (e) {} }
+  if (htfKey !== key) return; HTF = acc; dirty = true; if (bars.length) recompute();
+}
+async function loadBars() { HTF = []; htfKey = '';
   setStat('불러오는 중…');
   try {
     const j = await (await fetch(`https://api.bybit.com/v5/market/kline?category=linear&symbol=${sym()}&interval=${TF}&limit=1000`)).json();
@@ -119,7 +150,7 @@ async function loadBars() {
     src = 'OKX'; connectWS(true);
   }
   cs.applyOptions({ priceFormat: { type: 'price', precision: COIN === 'BTC' ? 0 : 1, minMove: COIN === 'BTC' ? 1 : .1 } }); cs.setData(bars); recompute(); { const n = bars.length, st = A.cnt && A.cnt.seq.length ? Math.max(0, A.cnt.seq[0].i - 10) : n - 150; chart.timeScale().setVisibleLogicalRange({ from: Math.max(st, n - 400), to: n + 45 }) }
-  setStat(`${src} 실시간 연결`);
+  setStat(`${src} 실시간 연결`); loadHTF();
 }
 let src = '';
 function connectWS(fallback) {
@@ -214,19 +245,15 @@ function recompute() {
       else { if (bars[k].close < v - a * .1) { t.ev.push({ k, kind: '이탈', p: bars[k].low, pct: (bars[k].close / v - 1) * 100 }); t.broken = k; break }
              if (bars[k].low < v && bars[k].close >= v) t.ev.push({ k, kind: '가짜 이탈', p: bars[k].low, pct: (bars[k].low / v - 1) * 100 }) } }
     { const br = t.ev.filter(e => !e.kind.startsWith('가짜')), fk = t.ev.filter(e => e.kind.startsWith('가짜')); t.ev = fk.slice(-1).concat(br) } A.tl.push(t) });
-  // ---- FVG (안 채워진 것만, 채움 %) ----
-  A.fvg = [];
-  for (let i = Math.max(2, n - 300); i < n; i++) {
-    const b0 = bars[i - 2], b2 = bars[i];
-    let g = null;
-    if (b2.low > b0.high && b2.low - b0.high > a * .3) g = { up: true, top: b2.low, bot: b0.high };
-    if (b2.high < b0.low && b0.low - b2.high > a * .3) g = { up: false, top: b0.low, bot: b2.high };
-    if (!g) continue; g.i = i - 1; let fill = 0;
-    for (let k = i + 1; k < n; k++) { const f = g.up ? (g.top - bars[k].low) / (g.top - g.bot) : (bars[k].high - g.bot) / (g.top - g.bot); fill = Math.max(fill, f); if (fill >= 1) break }
-    if (fill < 1) { g.fill = Math.max(0, fill); A.fvg.push(g) }
-  }
+  // ---- FVG (안 채워진 것만, 과거 것 전부 + 큰 시간봉 FVG) ----
+  A.fvg = fvgOf(bars, a * .3);
   A.fvgAll = A.fvg.slice();
-  A.fvg = A.fvg.filter(g => Math.abs((g.top + g.bot) / 2 - last) < a * 15).sort((x, y) => Math.abs((x.top + x.bot) / 2 - last) - Math.abs((y.top + y.bot) / 2 - last)).slice(0, 3);
+  A.htf = HTF.map(g => { const k = bars.findIndex(b => b.time >= g.t); const i = k < 0 ? n - 1 : k; let fill = g.fill;
+      for (let q = Math.max(i + 1, 0); q < n; q++) { const f = g.up ? (g.top - bars[q].low) / (g.top - g.bot) : (bars[q].high - g.bot) / (g.top - g.bot); fill = Math.max(fill, f); if (fill >= 1) break }
+      return { ...g, i, fill } }).filter(g => g.fill < 1);
+  A.fvgAll = A.fvgAll.concat(A.htf);
+  A.fvg = A.fvg.sort((x, y) => Math.abs((x.top + x.bot) / 2 - last) - Math.abs((y.top + y.bot) / 2 - last)).slice(0, 12);
+  A.htf = A.htf.sort((x, y) => Math.abs((x.top + x.bot) / 2 - last) - Math.abs((y.top + y.bot) / 2 - last)).slice(0, 8);
   // ---- 다이버전스 (RSI 꼭짓점) ----
   A.div = []; const P3 = piv(bars, 3);
   const chk = (idx, low) => { const c = idx.filter(i => i > n - 150); if (c.length < 2) return;
@@ -407,6 +434,12 @@ function draw() {
     const x0 = X(chart, g.i), y1 = Y(g.top), y2 = Y(g.bot); if (x0 == null || y1 == null) continue; const col = g.up ? C.fvgU : C.fvgD;
     ctx.fillStyle = col + '26'; ctx.fillRect(x0, y1, xr - x0, Math.max(2, y2 - y1)); ctx.strokeStyle = col + '88'; ctx.strokeRect(x0, y1, xr - x0, Math.max(2, y2 - y1));
     label(ctx, x0 + 2, (y1 + y2) / 2, g.fill < .05 ? 'FVG (빈칸)' : `FVG ${Math.round(g.fill * 100)}% 채움`, col);
+  }
+  if (on.fvg && A.htf) for (const g of A.htf) {   // 큰 시간봉 FVG: 점선 테두리 + 시간봉 이름
+    const x0 = Math.max(0, X(chart, g.i) ?? 0), y1 = Y(g.top), y2 = Y(g.bot); if (y1 == null || y2 == null) continue; const col = g.up ? C.fvgU : C.fvgD;
+    ctx.fillStyle = col + '1a'; ctx.fillRect(x0, y1, xr - x0, Math.max(2, y2 - y1)); ctx.strokeStyle = col; ctx.lineWidth = 1.5; ctx.setLineDash([6, 4]);
+    ctx.strokeRect(x0, y1, xr - x0, Math.max(2, y2 - y1)); ctx.setLineDash([]); ctx.lineWidth = 1;
+    label(ctx, xr, (y1 + y2) / 2, `${g.tf} FVG ${fmt((g.top + g.bot) / 2)}${g.fill >= .05 ? ' · ' + Math.round(g.fill * 100) + '%' : ''}`, col, 'right');
   }
   // 피보
   if (on.fib && A.fib) { const { p1, p2 } = A.fib, up = p2.p > p1.p, rg = p2.p - p1.p;
