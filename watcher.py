@@ -117,15 +117,22 @@ def divergences(d, R):
     return out
 
 def zigzag(d, th):
-    """th(예: 0.04=4%) 이상 반대로 움직인 확정 꼭짓점 [(인덱스, 가격, 'H'/'L')]"""
+    """th(예: 0.04=4%) 이상 반대로 움직인 꼭짓점 [(인덱스, 가격, 'H'/'L')]. 마지막 꼭짓점은 더 가면 따라 옮김(멈춤 버그 수정)"""
     piv = []; mode = None; hi = (0, d[0][2]); lo = (0, d[0][3])
     for i, x in enumerate(d):
-        if x[2] > hi[1]: hi = (i, x[2])
-        if x[3] < lo[1]: lo = (i, x[3])
-        if mode != "down" and x[3] < hi[1] * (1 - th) and hi[0] >= lo[0]:
-            piv.append((hi[0], hi[1], "H")); mode = "down"; lo = (i, x[3])
-        elif mode != "up" and x[2] > lo[1] * (1 + th) and lo[0] >= hi[0]:
-            piv.append((lo[0], lo[1], "L")); mode = "up"; hi = (i, x[2])
+        if mode is None:
+            if x[2] > hi[1]: hi = (i, x[2])
+            if x[3] < lo[1]: lo = (i, x[3])
+            if x[3] < hi[1] * (1 - th) and hi[0] < i: piv.append((hi[0], hi[1], "H")); mode = "down"; lo = (i, x[3])
+            elif x[2] > lo[1] * (1 + th) and lo[0] < i: piv.append((lo[0], lo[1], "L")); mode = "up"; hi = (i, x[2])
+        elif mode == "up":
+            if x[3] < piv[-1][1]: piv[-1] = (i, x[3], "L"); hi = (i, x[2]); continue   # 저점이 더 내려감 → 저점 옮김
+            if x[2] > hi[1]: hi = (i, x[2])
+            if x[3] < hi[1] * (1 - th): piv.append((hi[0], hi[1], "H")); mode = "down"; lo = (i, x[3])
+        else:
+            if x[2] > piv[-1][1]: piv[-1] = (i, x[2], "H"); lo = (i, x[3]); continue   # 고점이 더 올라감 → 고점 옮김
+            if x[3] < lo[1]: lo = (i, x[3])
+            if x[2] > lo[1] * (1 + th): piv.append((lo[0], lo[1], "L")); mode = "up"; hi = (i, x[2])
     return piv
 
 def fib_levels(h1):
