@@ -200,6 +200,8 @@ function zigzag(b, th) { // th = ATR 배수로 만든 가격폭 배열
     if (dir >= 0 && b[i].low < b[hi].high - th[i] && hi > (P.length ? P[P.length - 1].i : -1)) { if (dir === 0 || dir === 1) P.push({ i: hi, p: b[hi].high, t: 'H' }); dir = -1; lo = i }
     else if (dir <= 0 && b[i].high > b[lo].low + th[i] && lo > (P.length ? P[P.length - 1].i : -1)) { P.push({ i: lo, p: b[lo].low, t: 'L' }); dir = 1; hi = i }
   }
+  if (P.length) { const q = P[P.length - 1];   // 마지막 꼭짓점 뒤에 더 낮은 저점/더 높은 고점이 나왔으면 그 자리로 옮김 (아직 끝나지 않은 파동)
+    for (let k = q.i + 1; k < b.length; k++) { if (q.t === 'L' && b[k].low < q.p) { q.i = k; q.p = b[k].low } if (q.t === 'H' && b[k].high > q.p) { q.i = k; q.p = b[k].high } } }
   return P;
 }
 function recompute() {
@@ -315,10 +317,11 @@ function recompute() {
       A.ch = { up, i, p: src(i), j, pj: src(j), k: kk, off, t3, p3: opp(t3) } } }
   // ---- 파동 카운트 (자동: 1~5 충격파 규칙 검사, 안 맞으면 A-B-C) ----
   A.cnt = null; A.path = null; A.ws = null;
-  const countOf = (zwX) => { const P = zwX.slice(-14); if (P.length < 3) return null;
+  const countOf = (zwX, s0opt) => { const P = zwX.slice(-14); if (P.length < 3) return null;
 
       let iMax = 0, iMin = 0; P.forEach((p, k) => { if (p.p > P[iMax].p) iMax = k; if (p.p < P[iMin].p) iMin = k });
       let s0 = Math.max(iMax, iMin); if (P.length - 1 - s0 < 2) s0 = Math.min(iMax, iMin);   // 가장 최근의 큰 고점·저점부터 셈
+      if (s0opt != null) s0 = s0opt;
       const seq = P.slice(s0), lab = Array(seq.length).fill(null); lab[0] = '시작';
       const NUM = ['', '①', '②', '③', '④', '⑤'];
       let st = 0;
@@ -331,8 +334,10 @@ function recompute() {
           cnt = w }
         // 지금 가격까지 검사: 마지막 구간이면, 시작점을 넘거나(③ 뒤) ① 영역에 들어오면 이 충격파 카운트는 틀림
         if (ok && cnt >= 1 && st + cnt === seq.length - 1) {
+          let back = last; for (let k = seq[st + cnt].i + 1; k < n; k++) back = dir > 0 ? Math.min(back, bars[k].low) : Math.max(back, bars[k].high);   // 마지막 꼭짓점 뒤 반대쪽 끝
+          if (cnt % 2 === 1 && dir * (back - base) <= 0) ok = false;          // ①·③ 뒤 되돌림이 시작점을 넘음
+          if (cnt === 3 && dir * (back - seq[st + 1].p) <= 0) ok = false;     // ④가 ① 영역 침범
           if (dir * (last - base) <= 0) ok = false;
-          if (cnt === 3 && dir * (last - seq[st + 1].p) <= 0) ok = false;
         }
         if (ok && cnt >= 1) { for (let w = 1; w <= cnt; w++) lab[st + w] = NUM[w];
           if (cnt < 5) break;
@@ -340,9 +345,13 @@ function recompute() {
           if (st + 8 < seq.length - 1) st = st + 8; else break }
         else { for (let w = 0; w < 3 && st + 1 + w < seq.length; w++) lab[st + 1 + w] = 'ABC'[w]; if (st + 3 < seq.length - 1) st = st + 3; else break }
       }
-      return { seq, lab, clean: lab.length > 2 && !lab.includes('A') && lab[2] === '②' } };
-  { let best = countOf(zw);   // 작은 꼭짓점 때문에 ABC 범벅이 되면, 더 큰 꼭짓점으로 다시 세어 깔끔한 카운트를 고름
-    if (best && !best.clean) for (const mul of [9, 13, 18]) { const c2 = countOf(zigzag(bars, at.map(v => v * mul))); if (c2 && c2.clean) { best = c2; break } }
+      return { seq, lab, clean: lab[1] === '①' && (lab.length < 3 || lab[2] === '②') } };
+  { let best = countOf(zw);   // ABC 범벅이면: 꼭짓점 크기(6·9·13·18배)와 시작점(뒤에 더 넘는 값이 없는 고점·저점)을 바꿔 가며 규칙에 맞는 카운트를 고름
+    if (best && !best.clean) search: for (const mul of [6, 9, 13, 18]) { const Z = mul === 6 ? zw : zigzag(bars, at.map(v => v * mul)), P = Z.slice(-14), m = P.length;
+      const def = countOf(Z); if (def && def.clean) { best = def; break }
+      for (let k = 0; k < m - 2; k++) { const rest = P.slice(k);
+        const ext = P[k].t === 'H' ? rest.every(q => q.p <= P[k].p) : rest.every(q => q.p >= P[k].p); if (!ext) continue;
+        const c2 = countOf(Z, k); if (c2 && c2.clean) { best = c2; break search } } }
     if (best) { const { seq, lab } = best;
       const NEXT = { '시작': '①', '①': '②', '②': '③', '③': '④', '④': '⑤', '⑤': 'A', 'A': 'B', 'B': 'C', 'C': '①' };
       let lastLab = null; for (let k = lab.length - 1; k >= 0; k--) if (lab[k]) { lastLab = lab[k]; break }
@@ -363,7 +372,7 @@ function recompute() {
         const add = (p, t, tg = true) => { if (p > 0) lv.push({ p, t, tg }) };
         const len = (x, y) => Math.abs(x.p - y.p);
         if (['②', '④', 'B'].includes(nx)) { const leg = lp2.p - pv.p; for (const r of [.382, .5, .618, .786]) add(lp2.p - leg * r, `${nx} 자리 ${r}`) }
-        else if (nx === '③' && L >= 3) { const w1 = len(seq[L - 2], seq[L - 3]); for (const m of [1, 1.618, 2.618]) add(st + dir * w1 * m, `③=${m}×①`) }
+        else if (nx === '③' && L >= 3) { const w1 = len(seq[L - 2], seq[L - 3]); for (const m of [.618, .786, 1, 1.618, 2.618]) add(st + dir * w1 * m, `③=${m}×①`) }
         else if (nx === '⑤' && L >= 5) { const w1 = len(seq[L - 4], seq[L - 5]), w13 = len(seq[L - 2], seq[L - 5]); add(st + dir * w1, '⑤=①'); add(st + dir * w1 * .618, '⑤=0.618①'); add(st + dir * w13 * .618, '⑤=0.618×(①~③)') }
         else if (nx === 'C' && L >= 3) { const wA = len(seq[L - 2], seq[L - 3]); for (const m of [.618, 1, 1.272, 1.618]) add(st + dir * wA * m, `C=${m}A`) }
         else { const leg = len(lp2, pv); for (const r of [.382, .5, .618]) add(st + dir * leg * r, `${nx} 목표 ${r}`) }
@@ -380,11 +389,25 @@ function recompute() {
         A.ws = pick(ok.filter(z => z.res).sort((x, y) => x.mid - y.mid)).concat(pick(ok.filter(z => !z.res).sort((x, y) => y.mid - x.mid)));
         A.wsFrom = lp2.i;
         // 예상 경로를 파동 규칙에 맞게: 이번 파동 끝 = 피보 목표 중 (지금까지 간 곳보다 더 가고, ③은 ① 끝·⑤는 ③ 끝·C는 A 끝을 넘는) 가장 가까운 값
-        const rule = nx === '③' ? seq[L - 2] : nx === '⑤' && L >= 3 ? seq[L - 3] : nx === 'C' ? seq[L - 2] : null;
+        const rule = nx === '③' ? seq[L - 2] : nx === '⑤' && L >= 2 ? seq[L - 2] : nx === 'C' ? seq[L - 2] : null;
         const tgDir = dir;
-        const T = lv.filter(q => q.tg && tgDir * (q.p - ex) > 0 && (!rule || tgDir * (q.p - rule.p) > 0)).sort((x, y) => tgDir * (x.p - y.p));
-        if (T.length && A.path) { const t1 = T[0].p; let t2 = t1 - (t1 - st) * .382; if (nx === '③' && dir * (t2 - rule.p) <= 0) t2 = rule.p + dir * Math.abs(t1 - rule.p) * .15;   // ④는 ① 영역 침범 금지
-          A.path = [{ i: n - 1, p: last, t: '' }, { i: n + 12, p: t1, t: `${nx} 끝?` }, { i: n + 34, p: t2, t: nx2 }] } }
+        // ②는 시작점을, ④는 ① 끝을 넘으면 안 됨 (되돌림 쪽 한계선)
+        const wall = nx === '②' && L >= 2 ? seq[L - 2] : nx === '④' && L >= 3 ? seq[L - 3] : null;
+        const TR = lv.filter(q => q.tg && tgDir * (q.p - ex) > 0 && (!rule || tgDir * (q.p - rule.p) > 0) && (!wall || tgDir * (q.p - wall.p) < 0)).sort((x, y) => tgDir * (x.p - y.p));
+        const T = TR.filter(q => Math.abs(q.p - last) / last < .45);
+        if (A.path) {   // 규칙 맞는 가까운 목표 → 없으면 규칙 맞는 먼 목표 → 그것도 없으면 규칙선 바로 너머 / 지금까지 간 끝
+          const t1 = T.length ? T[0].p : TR.length ? TR[0].p : rule && tgDir * (ex - rule.p) <= 0 ? rule.p + dir * Math.abs(rule.p - st) * .05 : ex;
+          let t2 = t1 - (t1 - st) * .382;
+          const w2 = nx === '③' ? seq[L - 2] : nx === '①' ? lp2 : null;   // 다음 파동 한계: ④는 ① 끝, ②는 시작점을 넘지 않게
+          if (w2 && dir * (t2 - w2.p) <= 0) t2 = w2.p + dir * Math.abs(t1 - w2.p) * .15;
+          A.path = [{ i: n - 1, p: last, t: '' }, { i: n + 12, p: t1, t: `${nx} 끝?` }, { i: n + 34, p: t2, t: nx2 }];
+          if (!TR.length && t1 === ex && Math.abs(last - ex) > Math.abs(ex - st) * .15) {   // 목표 없이 이미 끝(ex)에서 되돌아오는 중 → 이번 파동은 ex에서 끝났을 가능성, 다음 파동을 그림
+            let exI = n - 1; for (let k = lp2.i + 1; k < n; k++) if ((up ? bars[k].high : bars[k].low) === ex) exI = k;
+            const prev = len(lp2, seq[L - 2]), w1 = L >= 4 ? len(seq[L - 3], seq[L - 4]) : prev;   // ④ 끝 → ⑤ = ① 길이
+            let tN = ['B', '②', '④'].includes(nx) ? ex - dir * (nx === '②' ? prev * 1.618 : nx === '④' ? w1 : prev) : ex - (ex - st) * .5;
+            if (nx === '③' && dir * (tN - seq[L - 2].p) <= 0) tN = seq[L - 2].p + dir * Math.abs(ex - seq[L - 2].p) * .15;   // ④는 ① 영역 밖
+            if (nx === '①' && dir * (tN - st) <= 0) tN = st + dir * Math.abs(ex - st) * .15;                                // ②는 시작점 밖
+            A.path = [{ i: exI, p: ex, t: `${nx} 끝났을 수도` }, { i: n - 1, p: last, t: '' }, { i: n + 24, p: tN, t: `${nx2} 끝?` }] } } }
     } }
   // 정보 줄
   const r = R[n - 1];
@@ -397,6 +420,18 @@ function recompute() {
 function X(ch, i) { return ch.timeScale().logicalToCoordinate(i) }
 function Y(p) { return cs.priceToCoordinate(p) }
 let placed = [], PW = 300;
+function boxText(ctx, x0, x1, y1, y2, t, col) {   // 박스 안에 반투명 글씨 (캔들 가리지 않게)
+  const left = Math.max(x0, 2) + 6, w = Math.max(40, x1 - left - 6); let fs = 12;
+  ctx.font = `bold ${fs}px -apple-system,"Noto Sans KR",sans-serif`;
+  while (fs > 9 && ctx.measureText(t).width > w) { fs--; ctx.font = `bold ${fs}px -apple-system,"Noto Sans KR",sans-serif` }
+  const y = (y1 + y2) / 2; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+  let lx = left; const tw = ctx.measureText(t).width;   // 다른 글씨와 겹치면 오른쪽으로 비켜 쓰기
+  for (let k = 0; k < 8; k++) { const hit = placed.find(r => lx < r.x + r.w && lx + tw > r.x && y - 7 < r.y + 19 && y + 7 > r.y); if (!hit) break; lx = hit.x + hit.w + 14 }
+  if (lx + tw > x1 - 4) lx = Math.max(2, x1 - 4 - tw);   // 오른쪽 끝을 넘으면 박스 안으로
+  placed.push({ x: lx, y: y - 9, w: tw });
+  ctx.globalAlpha = .55; ctx.lineWidth = 3; ctx.strokeStyle = '#131722'; ctx.strokeText(t, lx, y);
+  ctx.globalAlpha = .8; ctx.fillStyle = col; ctx.fillText(t, lx, y); ctx.globalAlpha = 1; ctx.lineWidth = 1;
+}
 function label(ctx, x, y, t, col, align = 'left', base = 'middle', fill = true) {
   ctx.font = 'bold 12px -apple-system,"Noto Sans KR",sans-serif'; const w = ctx.measureText(t).width + 10;
   let bx = align === 'right' ? x - w : align === 'center' ? x - w / 2 : x; let by = base === 'top' ? y : base === 'bottom' ? y - 18 : y - 9;
@@ -416,30 +451,27 @@ function draw() {
   ctx.save(); ctx.beginPath(); ctx.rect(0, 0, pw, Hh); ctx.clip();
   const xr = pw - 4;
   // 파동 후보 자리 (네모칸 + 이름·가격 + 규칙)
-  if (on.wave && A.wave) { const xs = X(chart, n - 1) ?? pw * .7, x0 = Math.min(xs + 6, xr - 150);
+  if (on.wave && A.wave) { const x0 = Math.min(X(chart, n - 60) ?? 0, xr - 220);
     for (const w of A.wave) { const col = w.up ? '#00e676' : '#ff5252', y1 = Y(w.hi), y2 = Y(w.lo); if (y1 == null || y2 == null) continue;
-      ctx.fillStyle = col + '30'; ctx.fillRect(x0, y1, xr - x0, Math.max(3, y2 - y1)); ctx.strokeStyle = col; ctx.lineWidth = 2; ctx.strokeRect(x0, y1, xr - x0, Math.max(3, y2 - y1)); ctx.lineWidth = 1;
-      const ym = (y1 + y2) / 2;
-      label(ctx, xr, ym - 10, `${w.up ? '반등' : '저항'} 후보 ${fmt(w.lo)}~${fmt(w.hi)}`, col, 'right');
-      label(ctx, xr, ym + 10, w.why + ' 겹침', col, 'right');
-      if (w.rule) label(ctx, xr, w.up ? y2 + 12 : y1 - 12, '※ ' + w.rule, '#ffe082', 'right', w.up ? 'top' : 'bottom') } }
+      ctx.fillStyle = col + '1c'; ctx.fillRect(x0, y1, xr - x0, Math.max(3, y2 - y1)); ctx.strokeStyle = col + 'cc'; ctx.lineWidth = 1.5; ctx.strokeRect(x0, y1, xr - x0, Math.max(3, y2 - y1)); ctx.lineWidth = 1;
+      boxText(ctx, x0, xr, y1, y2, `${w.up ? '반등' : '저항'} 후보 ${fmt(w.lo)}~${fmt(w.hi)} · ${w.why} 겹침${w.rule ? ' · ※ ' + w.rule : ''}`, col) } }
   // 지지·저항 구간
   if (on.sr && A.ws) for (const z of A.ws) {
     const col = z.res ? C.res : C.sup, y1 = Y(z.hi), y2 = Y(z.lo); if (y1 == null || y2 == null) continue; const x0 = X(chart, A.wsFrom) ?? 0;
     ctx.fillStyle = col + (z.fvg ? '33' : '1a'); ctx.fillRect(x0, y1, xr - x0, Math.max(3, y2 - y1));
     ctx.strokeStyle = col + (z.fvg ? 'ee' : '88'); ctx.lineWidth = z.fvg ? 2 : 1; ctx.strokeRect(x0, y1, xr - x0, Math.max(3, y2 - y1)); ctx.lineWidth = 1;
-    label(ctx, xr, (y1 + y2) / 2, `${z.fvg ? '★ ' : ''}${z.res ? '저항' : '지지'} ${fmt(z.mid)} · ${z.t.slice(0, 2).join('+')}${z.fvg ? '+FVG' : ''}`, col, 'right');
+    boxText(ctx, x0, xr, y1, y2, `${z.fvg ? '★ ' : ''}${z.res ? '저항' : '지지'} ${fmt(z.lo)}~${fmt(z.hi)} · ${z.t.join(' + ')}${z.fvg ? ' + FVG 겹침' : ''}`, col);
   }
   if (on.fvg && A.fvg) for (const g of A.fvg) {
     const x0 = X(chart, g.i), y1 = Y(g.top), y2 = Y(g.bot); if (x0 == null || y1 == null) continue; const col = g.up ? C.fvgU : C.fvgD;
     ctx.fillStyle = col + '26'; ctx.fillRect(x0, y1, xr - x0, Math.max(2, y2 - y1)); ctx.strokeStyle = col + '88'; ctx.strokeRect(x0, y1, xr - x0, Math.max(2, y2 - y1));
-    label(ctx, x0 + 2, (y1 + y2) / 2, g.fill < .05 ? 'FVG (빈칸)' : `FVG ${Math.round(g.fill * 100)}% 채움`, col);
+    boxText(ctx, x0, xr, y1, y2, `FVG ${fmt(g.bot)}~${fmt(g.top)} · ${g.fill < .05 ? '빈칸' : Math.round(g.fill * 100) + '% 채움'}`, col);
   }
   if (on.fvg && A.htf) for (const g of A.htf) {   // 큰 시간봉 FVG: 점선 테두리 + 시간봉 이름
     const x0 = Math.max(0, X(chart, g.i) ?? 0), y1 = Y(g.top), y2 = Y(g.bot); if (y1 == null || y2 == null) continue; const col = g.up ? C.fvgU : C.fvgD;
     ctx.fillStyle = col + '1a'; ctx.fillRect(x0, y1, xr - x0, Math.max(2, y2 - y1)); ctx.strokeStyle = col; ctx.lineWidth = 1.5; ctx.setLineDash([6, 4]);
     ctx.strokeRect(x0, y1, xr - x0, Math.max(2, y2 - y1)); ctx.setLineDash([]); ctx.lineWidth = 1;
-    label(ctx, xr, (y1 + y2) / 2, `${g.tf} FVG ${fmt((g.top + g.bot) / 2)}${g.fill >= .05 ? ' · ' + Math.round(g.fill * 100) + '%' : ''}`, col, 'right');
+    boxText(ctx, x0, xr, y1, y2, `${g.tf} FVG ${fmt(g.bot)}~${fmt(g.top)} · ${g.fill < .05 ? '빈칸' : Math.round(g.fill * 100) + '% 채움'}`, col);
   }
   // 피보
   if (on.fib && A.fib) { const { p1, p2 } = A.fib, up = p2.p > p1.p, rg = p2.p - p1.p;
@@ -448,7 +480,7 @@ function draw() {
       ctx.strokeStyle = C.fib + (r < 0 ? '66' : 'aa'); ctx.setLineDash([2, 3]); ctx.beginPath(); ctx.moveTo(x0, y); ctx.lineTo(xr, y); ctx.stroke(); ctx.setLineDash([]);
       label(ctx, x0 + 4, y, `${t} · ${fmt(p)}`, C.fib, 'left', 'middle', false) } }
   // 파동 카운트
-  if (on.count && A.cnt) { const { seq, lab } = A.cnt;
+  if ((on.count || on.path) && A.cnt) { const { seq, lab } = A.cnt; if (!on.count) ctx.globalAlpha = .45;   // 예상 경로만 켜도 근거가 되는 파동 카운트를 흐리게 같이 보여줌
     ctx.strokeStyle = '#ffd54fcc'; ctx.lineWidth = 2; ctx.beginPath(); let f = true;
     seq.forEach(p => { const x = X(chart, p.i), y = Y(p.p); if (x == null || y == null) return; f ? ctx.moveTo(x, y) : ctx.lineTo(x, y); f = false }); ctx.stroke();
     const lp = seq[seq.length - 1], xl = X(chart, lp.i), yl = Y(lp.p), xn = X(chart, n - 1), yn = Y(A.last);
@@ -459,7 +491,7 @@ function draw() {
       ctx.fillStyle = col; ctx.beginPath(); ctx.arc(x, y, 4, 0, 7); ctx.fill();
       ctx.font = 'bold 16px -apple-system,"Noto Sans KR",sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = top ? 'bottom' : 'top';
       ctx.lineWidth = 4; ctx.strokeStyle = '#131722'; ctx.strokeText(lab[k], x, top ? y - 8 : y + 8); ctx.fillText(lab[k], x, top ? y - 8 : y + 8); ctx.lineWidth = 1;
-      ctx.font = 'bold 11px sans-serif'; ctx.fillStyle = '#cfd3dc'; ctx.fillText(fmt(p.p), x, top ? y - 26 : y + 26) }); }
+      ctx.font = 'bold 11px sans-serif'; ctx.fillStyle = '#cfd3dc'; ctx.fillText(fmt(p.p), x, top ? y - 26 : y + 26) }); ctx.globalAlpha = 1; }
   // 예상 경로
   if (on.path && A.path) { ctx.strokeStyle = '#ffd54f'; ctx.lineWidth = 2.5; ctx.setLineDash([8, 6]); ctx.beginPath(); let f = true;
     A.path.forEach(p => { const x = X(chart, p.i), y = Y(p.p); if (x == null || y == null) return; f ? ctx.moveTo(x, y) : ctx.lineTo(x, y); f = false }); ctx.stroke(); ctx.setLineDash([]); ctx.lineWidth = 1;
