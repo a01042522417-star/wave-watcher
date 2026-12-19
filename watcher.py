@@ -7,7 +7,7 @@ BTC·ETH 15분 감시 프로그램 (알림 전용 — 주문은 절대 넣지 �
   3) 피보나치 + 청산 몰린 곳 + 파동 끝 자리가 겹치는 "반등/저항 확률 높은 자리"(네모칸) 계산
   4) 감지된 게 있으면 그림 + Claude 판단 → ntfy 폰 알림
 """
-import os, json, time, base64, datetime as dt, urllib.parse
+import os, re, json, time, base64, shutil, subprocess, datetime as dt, urllib.parse
 import requests
 import matplotlib
 matplotlib.use("Agg")
@@ -328,7 +328,15 @@ def draw(c, src, d, R, divs, levels, fibs, bins, bw, boxes, path):
 SYSTEM = """너는 BTC·ETH 엘리엇 파동, 피보나치, RSI 다이버전스, 거래량, 청산 맵을 보는 분석가야. 감시 프로그램이 뭔가를 감지했을 때만 불려.
 규칙:
 - 한국어, 아주 짧고 쉽게(전체 600자 이내). 어려운 말은 풀어서.
-- 순서: ① 무슨 일(한 줄) ② 세부 파동 위치, 그리고 이번 일로 큰 시간봉 파동(4시간·일봉) 카운트가 바뀌는지 ③ 다이버전스: 떴는지/뜰 것 같은지 + 지켜볼 RSI 숫자 ④ 거래량 해석(진짜 반등/힘 없는 반등 등) ⑤ 네모칸(피보·청산·파동이 겹친 자리) 중 가장 중요한 1~2개와 이유 ⑥ 꼭 볼 가격 2~3개(꼬리 기준인지 15분·1시간·4시간 종가 기준인지) ⑦ 확률 2~3줄(합 100%)
+- 아래 7개 제목을 이 모양 그대로 줄 맨 앞에 써(번호·동그라미 숫자·** 같은 꾸밈표 쓰지 마. 폰 알림이라 그대로 보임):
+★ 무슨 일: 한 줄
+★ 파동 위치: 세부 파동 위치 + 이번 일로 큰 시간봉(4시간·일봉) 카운트가 바뀌는지
+★ 다이버전스: 떴는지/뜰 것 같은지 + 지켜볼 RSI 숫자
+★ 거래량: 진짜 반등/힘 없는 반등 등
+★ 중요 자리: 네모칸(피보·청산·파동 겹친 곳) 1~2개와 이유
+★ 볼 가격: 2~3개, 줄마다 '- '로 시작, 꼬리 기준인지 15분·1시간·4시간 종가 기준인지
+★ 확률: 2~3줄, 줄마다 '- '로 시작, 합 100%
+- 제목 사이에는 빈 줄 하나. 파동 이름(①②③, a·b·c)은 본문에서 써도 돼.
 - 그림이 같이 와. 그림의 네모칸(이름·가격 적힘)·점선·RSI를 근거로 써. 청산 몰린 곳은 참고 데이터(boxes의 why)에 있어.
 - 심리·뉴스 빼고 기술적으로만. 매수/매도 지시는 하지 마.
 - 마지막 줄: 파동 해석이라 틀릴 수 있고, 투자 조언이 아니에요."""
@@ -348,14 +356,51 @@ def ask_claude(c, events, ctx, img_path):
     if r.status_code != 200:
         print("Claude 응답 오류", r.status_code, r.text[:300], flush=True); return None
     j = r.json(); txt = "".join(p.get("text", "") for p in j.get("content", []) if p.get("type") == "text").strip()
+    txt = clean_msg(txt)
     print(f"Claude OK: {len(txt)}자, stop={j.get('stop_reason')}", flush=True)
     return txt
 
+def clean_msg(t):
+    # 폰에서 그대로 보이는 ** 꾸밈표 / 줄 앞 동그라미 번호 없애기
+    t = re.sub(r"(?m)^\s*[①②③④⑤⑥⑦⑧⑨⑩]\s*\*\*(.+?)\*\*", r"★ \1", t)
+    t = re.sub(r"(?m)^\s*\*\*\s*[①②③④⑤⑥⑦⑧⑨⑩]\s*(.+?)\*\*", r"★ \1", t)
+    t = re.sub(r"(?m)^\s*[①②③④⑤⑥⑦⑧⑨⑩]\s+(?=[가-힣])", "★ ", t)
+    return t.replace("**", "").replace("__", "")
+
 # ============ 알림 ============
+REPO_RAW = "https://raw.githubusercontent.com/" + os.getenv("GITHUB_REPOSITORY", "a01042522417-star/wave-watcher") + "/main/"
+
+def publish_img(img_path):
+    # 그림을 저장소 alerts/ 폴더에 올려서 링크로 보냄 → ntfy 첨부처럼 몇 시간 뒤 사라지지 않음
+    if not os.getenv("GITHUB_ACTIONS"): return None
+    try:
+        os.makedirs("alerts", exist_ok=True)
+        name = f"alerts/{os.path.basename(img_path)[:-4]}_{dt.datetime.now(KST):%Y%m%d_%H%M}.png"
+        shutil.copy(img_path, name)
+        g = ["git", "-c", "user.name=wave-watcher", "-c", "user.email=watcher@users.noreply.github.com"]
+        old = sorted(f for f in os.listdir("alerts") if f.endswith(".png"))
+        cut = (dt.datetime.now(KST) - dt.timedelta(days=5)).strftime("%Y%m%d")
+        for f in old:   # 5일 지난 그림은 지워서 저장소 가볍게
+            m = re.search(r"_(\d{8})_\d{4}\.png$", f)
+            if m and m.group(1) < cut: subprocess.run(g + ["rm", "-q", "--cached", "--ignore-unmatch", "alerts/" + f]); os.remove("alerts/" + f)
+        subprocess.run(g + ["add", "-f", name], check=True)
+        subprocess.run(g + ["commit", "-q", "-m", "알림 그림 " + name], check=True)
+        for _ in range(3):
+            if subprocess.run(g + ["push", "-q"]).returncode == 0: return REPO_RAW + name
+            subprocess.run(g + ["pull", "-q", "--rebase"])
+    except Exception as e: print("그림 올리기 실패:", e, flush=True)
+    return None
+
 def notify(title, msg, img_path):
     topic = os.getenv("NTFY_TOPIC")
     if DRY or not topic:
         print("\n=== 알림(미전송) ===\n" + title + "\n" + msg); return
+    url = publish_img(img_path)
+    if url:   # 링크 첨부 = 만료 없음, 누르면 그림 크게 열림
+        time.sleep(3)
+        requests.post(f"https://ntfy.sh/{topic}", params={"title": title}, data=msg[:3800].encode(), timeout=30,
+                      headers={"Attach": url, "Click": url, "Filename": url.rsplit("/", 1)[-1]})
+        print("그림 링크:", url, flush=True); return
     q = urllib.parse.urlencode({"title": title, "message": msg[:3800]})
     with open(img_path, "rb") as f:
         requests.put(f"https://ntfy.sh/{topic}?{q}", data=f, headers={"Filename": os.path.basename(img_path)}, timeout=30)
