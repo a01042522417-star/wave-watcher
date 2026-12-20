@@ -495,8 +495,9 @@ function draw() {
   // 예상 경로
   if (on.path && A.path) { ctx.strokeStyle = '#ffd54f'; ctx.lineWidth = 2.5; ctx.setLineDash([8, 6]); ctx.beginPath(); let f = true;
     A.path.forEach(p => { const x = X(chart, p.i), y = Y(p.p); if (x == null || y == null) return; f ? ctx.moveTo(x, y) : ctx.lineTo(x, y); f = false }); ctx.stroke(); ctx.setLineDash([]); ctx.lineWidth = 1;
-    A.path.slice(1).forEach(p => { const x = X(chart, p.i), y = Y(p.p); if (x == null || y == null) return; ctx.fillStyle = '#ffd54f'; ctx.beginPath(); ctx.arc(x, y, 5, 0, 7); ctx.fill();
-      label(ctx, x, y + (p.p < A.last ? 14 : -14), `${p.t} ${fmt(p.p)}`, '#ffd54f', 'center', p.p < A.last ? 'top' : 'bottom') }) }
+    A.path.forEach(p => { if (!p.t) return; const x = X(chart, p.i), y = Y(p.p); if (x == null || y == null) return; ctx.fillStyle = '#ffd54f'; ctx.beginPath(); ctx.arc(x, y, 5, 0, 7); ctx.fill();   // 이름 있는 점만 (지금 가격 점은 이름 없음)
+      const below = p.p < A.last;
+      label(ctx, x, y + (below ? 14 : -14), `${p.t} ${fmt(p.p)}`, '#ffd54f', 'center', below ? 'top' : 'bottom') }) }
   // 파동 꼭짓점
   if (on.zz && A.zz && A.zz.length > 1) { ctx.strokeStyle = '#ffd54f'; ctx.lineWidth = 1.5; ctx.beginPath();
     A.zz.forEach((p, k) => { const x = X(chart, p.i), y = Y(p.p); if (x == null || y == null) return; k ? ctx.lineTo(x, y) : ctx.moveTo(x, y) }); ctx.stroke(); ctx.lineWidth = 1;
