@@ -51,6 +51,7 @@ canvas.ov{position:absolute;left:0;top:0;pointer-events:none;z-index:5}
 <script>
 /* ================= 설정 ================= */
 const KST = 9 * 3600;                       // 축을 한국시간으로 보이게
+const WCOL = { '①': '#4fc3f7', '②': '#ff8a65', '③': '#66bb6a', '④': '#ffb74d', '⑤': '#ba68c8', 'A': '#ef5350', 'B': '#26c6da', 'C': '#ffee58', '시작': '#ff9800' };   // 파동별 색
 const LAYERS = [
   ['count', '파동 카운트', true], ['path', '예상 경로', true], ['wave', '파동 후보 자리', true], ['trend', '추세선', true], ['sr', '지지·저항', false], ['fvg', 'FVG', false], ['fake', '가짜 이탈', true],
   ['div', '다이버전스', true], ['fib', '피보나치', false], ['zz', '파동 꼭짓점', false], ['ch', '평행 채널', false]
@@ -481,23 +482,29 @@ function draw() {
       label(ctx, x0 + 4, y, `${t} · ${fmt(p)}`, C.fib, 'left', 'middle', false) } }
   // 파동 카운트
   if ((on.count || on.path) && A.cnt) { const { seq, lab } = A.cnt; if (!on.count) ctx.globalAlpha = .45;   // 예상 경로만 켜도 근거가 되는 파동 카운트를 흐리게 같이 보여줌
-    ctx.strokeStyle = '#ffd54fcc'; ctx.lineWidth = 2; ctx.beginPath(); let f = true;
-    seq.forEach(p => { const x = X(chart, p.i), y = Y(p.p); if (x == null || y == null) return; f ? ctx.moveTo(x, y) : ctx.lineTo(x, y); f = false }); ctx.stroke();
-    const lp = seq[seq.length - 1], xl = X(chart, lp.i), yl = Y(lp.p), xn = X(chart, n - 1), yn = Y(A.last);
-    if (xl != null && xn != null) { ctx.setLineDash([5, 4]); ctx.beginPath(); ctx.moveTo(xl, yl); ctx.lineTo(xn, yn); ctx.stroke(); ctx.setLineDash([]) }
+    // 파동마다 다른 색: 각 선은 '끝나는 점'의 이름 색 (예: A 선 = A 시작점 → A 끝점)
+    const seg = (a, b, col, dash, tag) => { const x1 = X(chart, a.i), y1 = Y(a.p), x2 = X(chart, b.i), y2 = Y(b.p); if (x1 == null || x2 == null || y1 == null || y2 == null) return;
+      ctx.strokeStyle = col; ctx.lineWidth = 3; ctx.setLineDash(dash || []); ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke(); ctx.setLineDash([]);
+      if (tag && Math.abs(x2 - x1) > 30) { const mx = (x1 + x2) / 2, my = (y1 + y2) / 2; ctx.font = 'bold 12px -apple-system,"Noto Sans KR",sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+        const w = ctx.measureText(tag).width + 10; ctx.fillStyle = '#131722dd'; ctx.fillRect(mx - w / 2, my - 9, w, 18); ctx.strokeStyle = col; ctx.lineWidth = 1; ctx.strokeRect(mx - w / 2, my - 9, w, 18); ctx.fillStyle = col; ctx.fillText(tag, mx, my) } };
+    for (let k = 1; k < seq.length; k++) { const L0 = lab[k] || ''; if (!WCOL[L0]) continue; seg(seq[k - 1], seq[k], WCOL[L0], null, `${L0}파 ${fmt(seq[k - 1].p)}→${fmt(seq[k].p)}`) }
+    const lp = seq[seq.length - 1]; if (A.cnt.nx && WCOL[A.cnt.nx]) seg(lp, { i: n - 1, p: A.last }, WCOL[A.cnt.nx], [6, 4], `${A.cnt.nx}파 진행 중`);
     ctx.lineWidth = 1;
     seq.forEach((p, k) => { if (!lab[k]) return; const x = X(chart, p.i), y = Y(p.p); if (x == null || y == null) return;
-      const top = p.t === 'H', abc = 'ABC'.includes(lab[k]), col = lab[k] === '시작' ? '#ff9800' : abc ? '#ff8a80' : '#ffd54f';
+      const top = p.t === 'H', abc = 'ABC'.includes(lab[k]), col = WCOL[lab[k]] || '#ff9800';
       ctx.fillStyle = col; ctx.beginPath(); ctx.arc(x, y, 4, 0, 7); ctx.fill();
       ctx.font = 'bold 16px -apple-system,"Noto Sans KR",sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = top ? 'bottom' : 'top';
       ctx.lineWidth = 4; ctx.strokeStyle = '#131722'; ctx.strokeText(lab[k], x, top ? y - 8 : y + 8); ctx.fillText(lab[k], x, top ? y - 8 : y + 8); ctx.lineWidth = 1;
       ctx.font = 'bold 11px sans-serif'; ctx.fillStyle = '#cfd3dc'; ctx.fillText(fmt(p.p), x, top ? y - 26 : y + 26) }); ctx.globalAlpha = 1; }
   // 예상 경로
-  if (on.path && A.path) { ctx.strokeStyle = '#ffd54f'; ctx.lineWidth = 2.5; ctx.setLineDash([8, 6]); ctx.beginPath(); let f = true;
-    A.path.forEach(p => { const x = X(chart, p.i), y = Y(p.p); if (x == null || y == null) return; f ? ctx.moveTo(x, y) : ctx.lineTo(x, y); f = false }); ctx.stroke(); ctx.setLineDash([]); ctx.lineWidth = 1;
-    A.path.forEach(p => { if (!p.t) return; const x = X(chart, p.i), y = Y(p.p); if (x == null || y == null) return; ctx.fillStyle = '#ffd54f'; ctx.beginPath(); ctx.arc(x, y, 5, 0, 7); ctx.fill();   // 이름 있는 점만 (지금 가격 점은 이름 없음)
+  if (on.path && A.path) { const pc = p => WCOL[[...(p.t || '')][0]] || '#ffd54f';   // 예상 경로도 도착하는 파동 색
+    ctx.lineWidth = 2.5; ctx.setLineDash([8, 6]);
+    for (let k = 1; k < A.path.length; k++) { const a = A.path[k - 1], b = A.path[k], x1 = X(chart, a.i), y1 = Y(a.p), x2 = X(chart, b.i), y2 = Y(b.p); if (x1 == null || x2 == null || y1 == null || y2 == null) continue;
+      ctx.strokeStyle = b.t ? pc(b) : pc(a); ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke() }
+    ctx.setLineDash([]); ctx.lineWidth = 1;
+    A.path.forEach(p => { if (!p.t) return; const x = X(chart, p.i), y = Y(p.p); if (x == null || y == null) return; ctx.fillStyle = pc(p); ctx.beginPath(); ctx.arc(x, y, 5, 0, 7); ctx.fill();   // 이름 있는 점만 (지금 가격 점은 이름 없음)
       const below = p.p < A.last;
-      label(ctx, x, y + (below ? 14 : -14), `${p.t} ${fmt(p.p)}`, '#ffd54f', 'center', below ? 'top' : 'bottom') }) }
+      label(ctx, x, y + (below ? 14 : -14), `${p.t} ${fmt(p.p)}`, pc(p), 'center', below ? 'top' : 'bottom') }) }
   // 파동 꼭짓점
   if (on.zz && A.zz && A.zz.length > 1) { ctx.strokeStyle = '#ffd54f'; ctx.lineWidth = 1.5; ctx.beginPath();
     A.zz.forEach((p, k) => { const x = X(chart, p.i), y = Y(p.p); if (x == null || y == null) return; k ? ctx.lineTo(x, y) : ctx.moveTo(x, y) }); ctx.stroke(); ctx.lineWidth = 1;
