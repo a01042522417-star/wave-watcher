@@ -142,12 +142,12 @@ def fib_levels(h1):
     p0, p1, p2 = z[-3], z[-2], z[-1]
     if p2[2] == "H":       # 마지막 확정 = 고점 → 지금 내려가는 중: 직전 상승다리(p1→p2) 되돌림 = 지지 후보
         lo, hi = p1[1], p2[1]
-        for r in (0.382, 0.5, 0.618, 0.786): out.append((hi - (hi - lo) * r, f"되돌림 {r}", "support"))
+        for r in (0.382, 0.5, 0.618, 0.786): out.append((hi - (hi - lo) * r, f"{r}", "support"))
         leg = p0[1] - p1[1]
         for r, nm in ((0.618, "C=0.618A"), (1.0, "C=A"), (1.272, "C=1.272A")): out.append((hi - leg * r, nm, "support"))
     else:                  # 마지막 확정 = 저점 → 지금 올라가는 중: 직전 하락다리(p1→p2) 되돌림 = 저항 후보
         hi, lo = p1[1], p2[1]
-        for r in (0.382, 0.5, 0.618, 0.786): out.append((lo + (hi - lo) * r, f"되돌림 {r}", "resist"))
+        for r in (0.382, 0.5, 0.618, 0.786): out.append((lo + (hi - lo) * r, f"{r}", "resist"))
         leg = p1[1] - p0[1]
         for r, nm in ((0.618, "C=0.618A"), (1.0, "C=A"), (1.272, "C=1.272A")): out.append((lo + leg * r, nm, "resist"))
     return [(p, n, k) for p, n, k in out if 0.75 * last < p < 1.3 * last], z
@@ -183,9 +183,10 @@ def confluence(last, fibs, bins, bw, levels):
     cand = []   # (가격, 이름, 종류, 점수, 방향 +1=반등 -1=저항)
     for p, n, k in fibs: cand.append((p, f"피보 {n}", "fib", 1.0, 1 if k == "support" else -1))
     for lv in levels:
+        if lv["kind"] not in ("support", "resist"): continue   # 돌파·이탈 선은 네모칸 재료에서 뺌
         sd = {"support": 1, "resist": -1}.get(lv["kind"])
         for p in sorted({lv["low"], lv["high"]}):
-            cand.append((p, f"파동 자리: {lv['name']}", "wave", 1.5, sd if sd else (1 if p < last else -1)))
+            cand.append((p, re.sub(r"\s*\(.*?\)", "", lv["name"]), "wave", 1.5, sd if sd else (1 if p < last else -1)))
     if bins:
         mx = max(max(a, b) for a, b in bins.values()) or 1
         for b, (Lq, Sq) in bins.items():
@@ -193,7 +194,7 @@ def confluence(last, fibs, bins, bw, levels):
             if b > last * .997 and Sq > .35 * mx: cand.append((b, "숏 청산 몰림", "liq", 1.0 + Sq / mx, -1, Sq))
     cand.sort(key=lambda x: x[0]); tol = last * 0.006; groups = []
     for c_ in cand:
-        if groups and c_[0] - groups[-1][-1][0] <= tol: groups[-1].append(c_)
+        if groups and c_[0] - groups[-1][-1][0] <= tol and c_[0] - groups[-1][0][0] <= 2 * tol: groups[-1].append(c_)
         else: groups.append([c_])
     boxes = []
     for g in groups:
@@ -202,10 +203,11 @@ def confluence(last, fibs, bins, bw, levels):
             lo, hi = min(x[0] for x in g), max(x[0] for x in g); pad = last * 0.0015; mid = (lo + hi) / 2
             vote = sum(x[4] * x[3] for x in g)
             side = ("반등" if vote > 0 else "저항") if lo - pad <= last <= hi + pad else ("반등" if mid < last else "저항")
-            why = sorted({x[1] for x in g if x[2] != "liq"})
+            why = [x[1] for x in sorted(g, key=lambda x: -x[3]) if x[2] == "wave"][:1] + sorted({x[1] for x in g if x[2] == "fib"})[:2]
+            why = list(dict.fromkeys(why))
             for nm in ("롱 청산 몰림", "숏 청산 몰림"):
                 tot = sum(x[5] for x in g if x[1] == nm)
-                if tot: why.append(f"{nm} ≈{tot / 1e6:,.0f}백만$")
+                if tot: why.append(nm.replace(" 몰림", ""))
             boxes.append(dict(lo=lo - pad, hi=hi + pad, side=side, score=round(score, 1), why=why, dist=round((mid / last - 1) * 100, 2)))
     below = sorted([b for b in boxes if b["side"] == "반등"], key=lambda b: -b["hi"])[:2]
     above = sorted([b for b in boxes if b["side"] == "저항"], key=lambda b: b["lo"])[:2]
@@ -332,21 +334,24 @@ def draw(c, src, d, R, divs, levels, fibs, bins, bw, boxes, path):
     plt.savefig(path, dpi=100, facecolor=BG, bbox_inches="tight"); plt.close()
 
 # ============ Claude ============
-SYSTEM = """너는 BTC·ETH 엘리엇 파동, 피보나치, RSI 다이버전스, 거래량, 청산 맵을 보는 분석가야. 감시 프로그램이 뭔가를 감지했을 때만 불려.
+SYSTEM = """너는 BTC·ETH 엘리엇 파동, 피보나치, RSI 다이버전스, 청산 맵을 보는 분석가야. 감시 프로그램이 뭔가를 감지했을 때만 불려.
+폰 알림이라 '간단·명료·정확'이 전부야. 설명·이유 문장·비교·시간 이야기(예: '5시 45분 하락 때보다') 쓰지 마. 숫자와 근거 이름만.
+형식(이 모양 그대로, 번호·** 꾸밈표 금지, 전체 350자 이내):
+★ 감지: 한 줄 (무슨 일이 났는지만)
+★ 파동: 한 줄 (예: 1시간 ②의 c 진행 중, 무효 1,413.9)
+★ 다이버전스: 한 줄 (예: 1시간 상승 다이버전스 RSI 33→39 / 없음)
+★ 자리:
+- 가격~가격 지지 = 근거 이름만 (예: 피보 0.618 + 롱 청산)
+- 가격~가격 저항 = 근거 이름만 (예: ① 고점 + 숏 청산)
+★ 볼 가격:
+- 가격 1시간 종가 이탈/돌파 → 다음 가격 (1~2줄, 꼬리/종가·시간봉 표시)
+★ 확률:
+- 시나리오 짧게 + %  (2~3줄, 합 100%)
+마지막 줄: 투자 조언 아님
 규칙:
-- 한국어, 아주 짧고 쉽게(전체 600자 이내). 어려운 말은 풀어서.
-- 아래 7개 제목을 이 모양 그대로 줄 맨 앞에 써(번호·동그라미 숫자·** 같은 꾸밈표 쓰지 마. 폰 알림이라 그대로 보임):
-★ 무슨 일: 한 줄
-★ 파동 위치: 세부 파동 위치 + 이번 일로 큰 시간봉(4시간·일봉) 카운트가 바뀌는지
-★ 다이버전스: 떴는지/뜰 것 같은지 + 지켜볼 RSI 숫자
-★ 거래량: 진짜 반등/힘 없는 반등 등
-★ 중요 자리: 네모칸(피보·청산·파동 겹친 곳) 1~2개와 이유
-★ 볼 가격: 2~3개, 줄마다 '- '로 시작, 꼬리 기준인지 15분·1시간·4시간 종가 기준인지
-★ 확률: 2~3줄, 줄마다 '- '로 시작, 합 100%
-- 제목 사이에는 빈 줄 하나. 파동 이름(①②③, a·b·c)은 본문에서 써도 돼.
-- 그림이 같이 와. 그림의 네모칸(이름·가격 적힘)·점선·RSI를 근거로 써. 청산 몰린 곳은 참고 데이터(boxes의 why)에 있어.
-- 심리·뉴스 빼고 기술적으로만. 매수/매도 지시는 하지 마.
-- 마지막 줄: 파동 해석이라 틀릴 수 있고, 투자 조언이 아니에요."""
+- 거래량은 감지 내용이 거래량일 때만 '★ 감지' 줄에 '거래량 3배 급락'처럼 짧게. 따로 항목 만들지 마.
+- 근거 이름은 피보 0.382/0.5/0.618/0.786, 롱 청산, 숏 청산, ①고점·②저점 같은 파동 자리, 전 고점/전 저점 중에서만.
+- 그림과 참고 데이터(boxes의 why, fib, pivots)를 근거로. 매수/매도 지시 금지. 기술적 내용만."""
 
 def ask_claude(c, events, ctx, img_path):
     key = os.getenv("ANTHROPIC_API_KEY")
@@ -463,9 +468,7 @@ def check_ma(c, st):
         st["ma"][key] = time.time() * 1000
         when = dt.datetime.fromtimestamp(sg["t"] / 1000, KST).strftime("%m/%d %H시") if sg["t"] else "-"
         title = f"{c} {nm} 이평선 {stage}차 매도 신호"
-        msg = (f"★ {nm} {stage}차 신호 ({when} 시작 봉 마감)\n- {sg['why']}\n- 종가 {sg['close']:,.2f}\n"
-               f"- 5선 {sg['m5']:,.1f} · 20선 {sg['m20']:,.1f} · 60선 {sg['m60']:,.1f}\n"
-               f"★ 참고\n- {MA_NOTE[stage]}\n- 알림 전용이에요. 주문은 넣지 않아요. 투자 조언이 아니에요. ({src})")
+        msg = (f"★ {nm} {stage}차 매도 신호 ({when} 시작 봉)\n- {sg['why']}\n- 종가 {sg['close']:,.1f} · 20선 {sg['m20']:,.1f} · 60선 {sg['m60']:,.1f}\n투자 조언 아님 · 알림 전용")
         print(c, "이평선 신호 알림:", title, flush=True)
         notify_text(title, msg)
 
@@ -520,7 +523,7 @@ def main():
             if b["lo"] * .996 <= last <= b["hi"] * 1.004:
                 k = f"{c}-box-{round(b['lo'], -1)}"
                 if now_ms - st["seen"].get(k, 0) > 6 * 3600_000:
-                    st["seen"][k] = now_ms; events.append(dict(kind=f"{b['side']} 확률 높은 자리 도착 ({b['lo']:,.0f}~{b['hi']:,.0f}: " + ", ".join(b["why"])[:120] + ")"))
+                    st["seen"][k] = now_ms; events.append(dict(kind=f"{'지지' if b['side'] == '반등' else '저항'} 자리 도착 {b['lo']:,.0f}~{b['hi']:,.0f}"))
         if FORCE and not events: events.append(dict(kind="시험 알림 (감지 없음)"))
         if not events:
             print(c, "새로 감지된 것 없음", f"{last:,.2f}", flush=True); continue
@@ -533,8 +536,9 @@ def main():
                 if msg: st["ai"][today] = st["ai"].get(today, 0) + 1
             except Exception as e: print("Claude 오류:", e)
         if not msg:
-            msg = ("감지: " + " / ".join(e["kind"] for e in events) + f"\nRSI 15분 {ctx['rsi_15m']} · 1시간 {ctx['rsi_1H']}\n{vtxt}\n" +
-                   "\n".join(f"[{b['side']} 네모칸] {b['lo']:,.0f}~{b['hi']:,.0f}: " + ", ".join(b["why"]) for b in boxes) + "\n(AI 판단 없이 보낸 알림)")
+            msg = ("★ 감지: " + " / ".join(e["kind"] for e in events) + "\n★ 자리:\n" +
+                   "\n".join(f"- {b['lo']:,.0f}~{b['hi']:,.0f} {'지지' if b['side'] == '반등' else '저항'} = " + " + ".join(b["why"]) for b in boxes) +
+                   f"\n★ RSI: 15분 {ctx['rsi_15m']} · 1시간 {ctx['rsi_1H']}\n(AI 없이 보낸 알림)")
         print(c, "알림 보냄:", " / ".join(e["kind"] for e in events)[:200], "| AI" if st["ai"].get(today) else "| AI 없음", flush=True)
         notify(f"{c} {last:,.2f} | " + events[0]["kind"][:45], msg, img)
     keep = (dt.datetime.now(KST) - dt.timedelta(days=7)).strftime("%Y-%m-%d")
