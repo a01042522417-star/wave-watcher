@@ -16,7 +16,7 @@ from matplotlib import font_manager
 from matplotlib.patches import Rectangle
 
 COINS = ["BTC", "ETH"]
-MIN = {"15m": 15, "1H": 60, "4H": 240}
+MIN = {"15m": 15, "1H": 60, "4H": 240, "1D": 1440}
 MODEL = os.getenv("CLAUDE_MODEL", "claude-sonnet-5-5")
 MAX_AI_PER_DAY = int(os.getenv("MAX_AI_PER_DAY", "16"))   # 하루 Claude 호출 상한 (비용 상한)
 DRY = os.getenv("DRY_RUN") == "1"                         # 1이면 알림 안 보내고 화면에만 출력
@@ -28,13 +28,13 @@ def get(url, **p): return requests.get(url, params=p, headers=UA, timeout=15).js
 
 # ============ 데이터 ============
 def _bybit(c, tf, n):
-    j = get("https://api.bybit.com/v5/market/kline", category="linear", symbol=f"{c}USDT", interval={"15m": "15", "1H": "60", "4H": "240"}[tf], limit=n)
+    j = get("https://api.bybit.com/v5/market/kline", category="linear", symbol=f"{c}USDT", interval={"15m": "15", "1H": "60", "4H": "240", "1D": "D"}[tf], limit=n)
     return [[int(x[0]), *map(float, x[1:6])] for x in j["result"]["list"][::-1]]
 def _okx(c, tf, n):
-    j = get("https://www.okx.com/api/v5/market/candles", instId=f"{c}-USDT-SWAP", bar=tf, limit=n)
+    j = get("https://www.okx.com/api/v5/market/candles", instId=f"{c}-USDT-SWAP", bar={"1D": "1Dutc"}.get(tf, tf), limit=n)
     return [[int(x[0]), *map(float, x[1:6])] for x in j["data"][::-1]]
 def _binance(c, tf, n):
-    j = get("https://fapi.binance.com/fapi/v1/klines", symbol=f"{c}USDT", interval={"15m": "15m", "1H": "1h", "4H": "4h"}[tf], limit=n)
+    j = get("https://fapi.binance.com/fapi/v1/klines", symbol=f"{c}USDT", interval={"15m": "15m", "1H": "1h", "4H": "4h", "1D": "1d"}[tf], limit=n)
     return [[int(x[0]), *map(float, x[1:6])] for x in j]
 def _coinbase(c, tf, n):
     if tf == "4H":
@@ -412,14 +412,73 @@ def notify(title, msg, img_path):
     with open(img_path, "rb") as f:
         requests.put(f"https://ntfy.sh/{topic}?{q}", data=f, headers={"Filename": os.path.basename(img_path)}, timeout=30)
 
+# ============ 이평선(5·20·60) 매도 신호 — 백테스트에서 효과 있던 것만 ============
+# 일봉·4시간 = 1차 신호 / 1시간 = 3차 신호. 정배열(5>20>60) 시작 이후 그 신호가 '처음' 나온 봉에서만 알림.
+MA_RULES = [("1D", "일봉", 1), ("4H", "4시간", 1), ("1H", "1시간", 3)]
+MA_NOTE = {1: "백테스트: 일봉·4시간에서 1차 신호에 전부 정리한 게 가장 좋았음 (폭락장 피하기 용도)",
+           3: "백테스트: 1시간은 3차 신호만 쓸 때 괜찮았음 (1·2차는 가짜 신호 많음)"}
+def _sma(x, n): return [None if i < n - 1 else sum(x[i - n + 1:i + 1]) / n for i in range(len(x))]
+def ma_signal(d, stage):
+    """마지막 '닫힌' 봉에서 신호가 새로 생겼으면 설명 dict, 아니면 None"""
+    o = [x[1] for x in d]; c = [x[4] for x in d]
+    m5, m20, m60 = _sma(c, 5), _sma(c, 20), _sma(c, 60)
+    body = [abs(a - b) for a, b in zip(c, o)]; ab = _sma(body, 20)
+    pos = m20[60] > m60[60]; done = False; hit = None   # 창 시작 때 이미 20>60이면 보유 중으로 봄
+    for i in range(61, len(c)):
+        al = m5[i] > m20[i] > m60[i]; al0 = m5[i - 1] > m20[i - 1] > m60[i - 1]
+        if not pos:
+            if al and not al0: pos, done = True, False
+            continue
+        bear = c[i] < o[i]
+        e1 = c[i] < m20[i] and bear and (body[i] >= 1.5 * ab[i - 1] or (c[i - 1] < o[i - 1] and c[i - 1] < m20[i - 1]))
+        e3 = m20[i] < m60[i]
+        if stage == 1 and e1 and not done: done = True; hit = i
+        if e3:
+            if stage == 3: hit = i
+            pos = False
+    if hit != len(c) - 1: return None
+    i = hit
+    why = ("종가가 20선 아래로 " + ("큰 음봉" if body[i] >= 1.5 * ab[i - 1] else "음봉 2개 연속") + "으로 이탈") if stage == 1 else "20선이 60선 아래로 내려감 (역배열 시작)"
+    return dict(t=d[i][0], close=c[i], m5=m5[i], m20=m20[i], m60=m60[i], why=why)
+
+def notify_text(title, msg):
+    topic = os.getenv("NTFY_TOPIC")
+    if DRY or not topic:
+        print("\n=== 알림(미전송) ===\n" + title + "\n" + msg); return
+    requests.post(f"https://ntfy.sh/{topic}", params={"title": title}, data=msg.encode(), timeout=30,
+                  headers={"Priority": "high", "Tags": "warning"})
+
+def check_ma(c, st):
+    for tf, nm, stage in MA_RULES:
+        try:
+            src, d = candles(c, tf, 1000)
+            sg = ma_signal(d, stage)
+        except Exception as e:
+            print(c, tf, "이평선 확인 실패:", e, flush=True); continue
+        if FORCE and not sg and tf == "1D":
+            sg = dict(t=0, close=d[-1][4], m5=0, m20=0, m60=0, why="시험 알림")
+        if not sg: continue
+        key = f"{c}-{tf}-{stage}-{sg['t']}"
+        if key in st["ma"]: continue
+        st["ma"][key] = time.time() * 1000
+        when = dt.datetime.fromtimestamp(sg["t"] / 1000, KST).strftime("%m/%d %H시") if sg["t"] else "-"
+        title = f"{c} {nm} 이평선 {stage}차 매도 신호"
+        msg = (f"★ {nm} {stage}차 신호 ({when} 시작 봉 마감)\n- {sg['why']}\n- 종가 {sg['close']:,.2f}\n"
+               f"- 5선 {sg['m5']:,.1f} · 20선 {sg['m20']:,.1f} · 60선 {sg['m60']:,.1f}\n"
+               f"★ 참고\n- {MA_NOTE[stage]}\n- 알림 전용이에요. 주문은 넣지 않아요. 투자 조언이 아니에요. ({src})")
+        print(c, "이평선 신호 알림:", title, flush=True)
+        notify_text(title, msg)
+
 # ============ 메인 ============
 def main():
     st = json.load(open(STATE_F)) if os.path.exists(STATE_F) else {}
-    for k in ("seen", "ai", "big"): st.setdefault(k, {})
+    for k in ("seen", "ai", "big", "ma"): st.setdefault(k, {})
     cfg = json.load(open(LEVELS_F))
     now_ms = time.time() * 1000; today = dt.datetime.now(KST).strftime("%Y-%m-%d")
     st["seen"] = {k: v for k, v in st["seen"].items() if now_ms - v < 3 * 86400_000}
+    st["ma"] = {k: v for k, v in st["ma"].items() if now_ms - v < 30 * 86400_000}
     for c in COINS:
+        check_ma(c, st)
         levels = cfg.get(c, []); events = []; ctx = {"coin": c, "wave_context": cfg.get("wave_context", {}).get(c, "")}
         src, d15 = candles(c, "15m"); _, h1 = candles(c, "1H"); _, h4 = candles(c, "4H", 200)
         last = d15[-1][4]
